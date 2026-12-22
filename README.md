@@ -59,6 +59,7 @@ Munin's architecture and verifier gates are directly informed by the following r
 
 | Topic | Paper / Reference | Concrete Design Takeaway in Munin |
 |---|---|---|
+| **Hierarchical Memory & Top-Down Retrieval** | *xMemory: Beyond RAG for Agent Memory: Retrieval by Decoupling and Aggregation* (Hu et al., NeurIPS 2026, `arXiv:2602.02007`) | Directly inspired Munin's four-level hierarchy (raw messages → session episodes → atomic semantic claims → canonical topic pages/hubs), adaptive two-level `SPLIT` at `>=30` claims to control redundancy, and top-down progressive MCP retrieval (`list_topics` L0 → `read_topic` L1 → `inspect_raw` L2). |
 | **Iterative Agent Search** | *ReFind* (`arXiv:2608.12888`, Table 4) | Multi-query iterative lexical search with session deduplication beats single-shot retrieval; `recall` supports multi-query, time bounds, seen-session exclusion, and pagination. |
 | **Memory Echo Loops** | *Memory Echo* (`arXiv:2610.17763`) | Recalled memory echoed back into transcripts causes self-reinforcing hallucination loops; `munin_echo` (`trust="none"`) is dropped at ingest, FTS5, extraction, and consolidation. |
 | **Consolidation Risk & Gaming** | `arXiv:2605.12978`; `arXiv:2609.33013` | Naive append-only/LLM consolidation can degrade accuracy vs. raw trajectories, and "never promote" games governance metrics; Munin tracks `ignore_rate_alert` (>85%) and verifies sleep consolidation against paired non-inferiority gates. |

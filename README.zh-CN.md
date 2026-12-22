@@ -61,6 +61,7 @@ Munin 的核心架构取舍与 Verifier 闸门均来自以下文献与公开基�
 
 | 主题 | 论文 / 参考来源 | 在 Munin 中的具体落地 |
 |---|---|---|
+| **分层记忆与自顶向下检索** | *xMemory: Beyond RAG for Agent Memory: Retrieval by Decoupling and Aggregation*（Hu et al., NeurIPS 2026, `arXiv:2602.02007`） | 直接启发了 Munin 的四层记忆层次（原始消息 → 会话片段 → 原子语义 Claim → 规范主题页/Hub）、≥30 条自适应两级 `SPLIT` 去冗余机制、以及自顶向下渐进式 MCP 检索（`list_topics` L0 → `read_topic` L1 → `inspect_raw` L2）。 |
 | **多轮 Agent 迭代检索** | *ReFind*（`arXiv:2608.12888`, Table 4） | 证明多轮迭代词法检索 + 会话去重显著优于单轮检索；`recall` 原生支持多 query、时间窗、已看会话排除与分页。 |
 | **记忆回声循环污染** | *Memory Echo*（`arXiv:2610.17763`） | 记忆系统自身输出被二次摄入会放大幻觉；`munin_echo`（`trust="none"`）在摄入、FTS5、提取、合并四层全链路拦截。 |
 | **睡眠合并退化与刷分风险** | `arXiv:2605.12978`；`arXiv:2609.33013` | 盲目合并可能不如原始轨迹，“全部忽略”可骗过治理指标；Munin 监控 `ignore_rate > 85%` 告警，并用配对非劣效统计闸门验收。 |
