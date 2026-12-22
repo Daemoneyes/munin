@@ -61,13 +61,13 @@ Munin 的核心架构取舍与 Verifier 闸门均来自以下文献与公开基�
 
 | 主题 | 论文 / 参考来源 | 在 Munin 中的具体落地 |
 |---|---|---|
-| **Bitter Lesson 与原始日志闭环检索** | [*The bitter lesson for agent memory*](https://hatchery.build/blog/the-bitter-lesson-for-agent-memory)（Arjun Kumar / Hatchery, 2026-12） | Munin 的核心思想源头：保留不可变原始事件日志 + SQLite FTS5 闭环检索，把压缩推迟到查询时；OKF Wiki 仅作为原始日志之上的派生视图与物化缓存（提升检索信息气味、减少跳数），而非替代原始日志。 |
+| **Bitter Lesson 与原始日志闭环检索** | [*The bitter lesson for agent memory*](https://hatchery.build/blog/the-bitter-lesson-for-agent-memory)（Arjun Kumar / Hatchery, 2026-12）；[*MemoryTax: The Bitter Lesson of Agent Memory*](https://arxiv.org/abs/2610.29823)（Zedong Peng, 2026-10） | Munin 的核心思想源头：*“再强的阅读模型也找不回弱写入模型漏掉的信息”*——必须保留不可变原始事件日志 + SQLite FTS5 闭环检索，把压缩推迟到查询时；OKF Wiki 仅作为原始日志之上的派生缓存与信息气味，绝不替代 `inspect_raw`。 |
 | **分层记忆与自顶向下检索** | *xMemory: Beyond RAG for Agent Memory: Retrieval by Decoupling and Aggregation*（Hu et al., NeurIPS 2026, `arXiv:2602.02007`） | 直接启发了 Munin 的四层记忆层次（原始消息 → 会话片段 → 原子语义 Claim → 规范主题页/Hub）、≥30 条自适应两级 `SPLIT` 去冗余机制、以及自顶向下渐进式 MCP 检索（`list_topics` L0 → `read_topic` L1 → `inspect_raw` L2）。 |
 | **多轮 Agent 迭代检索** | *ReFind*（`arXiv:2608.12888`, Table 4） | 证明多轮迭代词法检索 + 会话去重显著优于单轮检索；`recall` 原生支持多 query、时间窗、已看会话排除与分页。 |
 | **记忆回声循环污染** | *Memory Echo*（`arXiv:2610.17763`） | 记忆系统自身输出被二次摄入会放大幻觉；`munin_echo`（`trust="none"`）在摄入、FTS5、提取、合并四层全链路拦截。 |
 | **睡眠合并退化与刷分风险** | `arXiv:2605.12978`；`arXiv:2609.33013` | 盲目合并可能不如原始轨迹，“全部忽略”可骗过治理指标；Munin 监控 `ignore_rate > 85%` 告警，并用配对非劣效统计闸门验收。 |
 | **编程任务负迁移** | *VibeMemBench*（`arXiv:2609.23570`）；*REM*（`arXiv:2610.27377`） | 过长记忆注入会损害强模型代码质量；Munin 强制 `max_tokens` 上限、单条关键词居中截断，并基于 Git `touched_files` 提示代码过期。 |
-| **领域与模型敏感性** | *MemoryTax*（`arXiv:2610.29823`）；*MemDelta*（`arXiv:2606.29914`） | 不迷信论文绝对分数；内置 Verifier-First 契约测试（`tests/verifiers/`）与 Tango/Bootstrap 配对统计闸门（`src/munin/eval/stats.py`）。 |
+| **领域与模型敏感性** | *MemDelta*（`arXiv:2606.29914`） | 不迷信论文绝对分数；内置 Verifier-First 契约测试（`tests/verifiers/`）与 Tango/Bootstrap 配对统计闸门（`src/munin/eval/stats.py`）。 |
 | **长程记忆公开基准** | *LongMemEval*（ICLR 2025, `xiaowu0162/LongMemEval`）；*Hindsight*（ACL 2026, `2026.acl-demo.27`） | 内置 5 类分层抽样评测框架，并在 Phase 1 蒸馏时将相对时间（“昨天/上周”）归一化为绝对 ISO 日期（`YYYY-MM-DD`）。 |
 | **提示注入与记忆投毒** | Agent Memory Poisoning（*MINJA*）与数据/控制流分离（*CaMeL*） | 4 级信任格、`pre_redact` + `verify_fragment_quote` 确定性门禁、`tombstones.jsonl` 级联遗忘、以及 20 例 L1–L4 对抗投毒闸门（`munin eval-poisoning`）。 |
 
