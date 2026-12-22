@@ -1,0 +1,49 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Lint, Typecheck, UT, OMP E2E & Poisoning Gate
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python & uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+          enable-cache: true
+
+      - name: Set up Node.js 22 (for real TypeScript OMP E2E)
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install dependencies
+        run: uv sync --all-groups --frozen
+
+      - name: Ruff lint
+        run: uv run ruff check src tests
+
+      - name: Mypy strict
+        run: uv run mypy
+
+      - name: Pytest (UT + Contract Verifiers + OMP TypeScript E2E)
+        run: uv run pytest -v
+
+      - name: Adversarial Poisoning Gate (20 cases)
+        run: uv run munin eval-poisoning
