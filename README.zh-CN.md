@@ -144,7 +144,9 @@ uv run munin sleep \
 }
 ```
 
-### 本地验证与质量闸门
+### 本地验证、基准评测与质量闸门
+
+完整、可复现的实测数据见 **[BENCHMARKS.md](./BENCHMARKS.md)**（116/116 契约测试、20/20 对抗投毒闸门、System-1 分类器 95% 准确率 / 0% 误覆盖，以及真实 LongMemEval-S 分层检索与端到端 QA 评测结果）。
 
 ```bash
 uv run ruff check src tests

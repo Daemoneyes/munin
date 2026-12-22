@@ -142,7 +142,9 @@ uv run munin sleep \
 }
 ```
 
-### Verification & Quality Gates
+### Verification, Benchmarks & Quality Gates
+
+See **[BENCHMARKS.md](./BENCHMARKS.md)** for full, reproducible evaluation results (116/116 contract verifiers, 20/20 adversarial poisoning gate, 95% System-1 decision accuracy with 0% false `SUPERSEDE`, and stratified LongMemEval-S retrieval + end-to-end QA numbers).
 
 ```bash
 uv run ruff check src tests
