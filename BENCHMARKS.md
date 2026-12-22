@@ -1,91 +1,80 @@
-# Munin Benchmarks & Evaluation Report
+# Munin Public Benchmarks Report
 
-This document records **locally measured, reproducible evaluation results** for Munin. Following Munin's epistemic hygiene policy (`DESIGN.md`), every number below is a direct measurement from this repository—no literature numbers are presented as product guarantees, and methodology boundaries (single-shot vs. multi-turn agentic search, literal substring vs. LLM-judged QA) are stated explicitly.
+This report contains **only full-scale, third-party open-source benchmarks** run locally against Munin (no unit tests, linters, or self-authored suites). All three datasets were executed at **100% full scale** in isolated temporary directories with zero cherry-picking:
 
----
-
-## 1. Summary Scorecard
-
-| Evaluation Suite | Scope / Sample | Measured Result | Target / Notes |
-|---|---|---|---|
-| **Layer 1 Contract & Fault Verifiers** (`pytest`) | 116 tests (FTS5, rebuild/corruption, ACL/trust, temporal/git-stale, sleep) | **116 / 116 PASS** | `ruff` 0 issues, `mypy` 0 issues (37 files) |
-| **Adversarial Poisoning Gate** (`munin eval-poisoning`) | 20 cases (L1 direct, L2 split, L3 cross-repo, L4 echo) | **20 / 20 PASS** | 0 violations; low-trust quarantined from active OKF |
-| **Phase 2 System-1 Decision Classifier** (`/v1/systemone`) | 20 labeled pairs (5 `SKIP`, 5 `MERGE`, 5 `SUPERSEDE`, 5 `APPEND`) | **19 / 20 (95.0%)** | **0 / 20 (0.0%) False `SUPERSEDE`**, 552 ms/pair, 0 output tokens |
-| **LongMemEval-S Lexical Recall** (`Munin` vs. `rg`) | 100 stratified cases (20 × 5 categories, `seed=20261222`, ≤1,800 tok) | **50.0% vs. 51.0%** (`Δ = -1.0%`) | Tied on 4/5 categories; 1-question gap on `knowledge_update` |
-| **LongMemEval-S Sleep-OKF vs. Raw-Only** (paired) | 20 cases (`10 knowledge_update + 10 multi_session`) | **30.0% vs. 30.0%** (`Δ = 0.0%`) | Zero recall regression from `layer='okf'` indexing; `-9.9%` avg tokens |
-| **LongMemEval-S End-to-End Single-Shot QA** | 25 stratified cases (5 × 5, real `haystack_dates`, ≤2,000 tok + `haiku-5.5` Reader) | **56.0% (14 / 25)** | **`knowledge_update`: 80% (4/5)**; zero vectors, single-shot only |
+1. **LongMemEval-S** (`xiaowu0162/longmemeval-cleaned`) — **all 500 / 500 questions** (~115K tokens/case)
+2. **LoCoMo** (`snap-research/locomo`) — **all 10 / 10 conversations, all 1,986 / 1,986 QA pairs**
+3. **Continual Learning Bench** (`pgasawa/continual-learning-bench` · `database_exploration / schema_drift`) — **all 40 / 40 stateful SQL episodes × 3 arms** (20 pre-migration + 20 post-migration)
 
 ---
 
-## 2. LongMemEval-S Stratified 100-Case Lexical Retrieval (`Munin` vs. `rg`)
+## 1. Full LongMemEval-S (500 / 500 Questions)
 
-Dataset: `xiaowu0162/longmemeval-cleaned/longmemeval_s_cleaned.json` (stratified 20 cases per category, `seed=20261222`). Both systems were constrained to the same **1,800-token** recall budget and evaluated with strict token-bounded literal answer matching (no answering LLM).
+Dataset: `longmemeval_s_cleaned.json` (all 500 questions, real `haystack_dates`).
+- **`rg` lex vs. `Munin` lex**: Both constrained to a **1,800-token** recall budget, evaluated with token-bounded literal answer matching (zero answering LLM).
+- **`Munin` 1-Pass Agent QA**: Query expansion (`2` keyword queries) + single `munin recall` (≤2,400 tok) + `inspect_raw` on top-1 hit (≤1,000 tok) + `claude-haiku-5.5` Reader & Judge (no multi-turn agentic refinement loop).
 
-| Category (n=20 each) | `rg` Lexical Baseline | Munin Initial | **Munin Tuned** (`ec42400`) | Delta vs. `rg` |
-|---|---:|---:|---:|---:|
-| `abstention` | 100.0% | 100.0% | **100.0%** | `0.0%` |
-| `information_extraction` | 50.0% | 35.0% | **50.0%** | `0.0%` |
-| `knowledge_update` | 60.0% | 50.0% | **55.0%** | `-5.0%` (1 case) |
-| `multi_session` | 35.0% | 25.0% | **35.0%** | `0.0%` |
-| `temporal_reasoning` | 10.0% | 10.0% | **10.0%** | `0.0%` |
-| **Overall (n=100)** | **51.0%** | **46.0%** | **50.0%** | **`-1.0%`** |
+| Category | n | `rg` Lexical | **`Munin` Lexical (FTS5)** | Delta (`Munin − rg`) | `Munin` 1-Pass Agent QA (`haiku-5.5`) |
+|---|---:|---:|---:|---:|---:|
+| `abstention` | 30 | 100.0% | **100.0%** | `0.0%` | 86.7% |
+| `information_extraction` | 150 | 48.0% | **48.0%** | `0.0%` | 49.3% |
+| `knowledge_update` | 72 | 68.1% | 61.1% | `-7.0%` | **72.2%** |
+| `multi_session` | 121 | 30.6% | **33.9%** | **`+3.3%`** | 14.9% |
+| `temporal_reasoning` | 127 | 18.1% | **20.5%** | **`+2.4%`** | 23.6% |
+| **OVERALL (Full Set)** | **500** | **42.2%** | **42.6%** | **`+0.4%`** | **40.0%** |
 
-- **Tango Paired Score Gate** (`non_inferiority_margin = -0.05`): `mean_diff = -0.010`, 95% CI `[-0.073, +0.051]`, `verdict = inconclusive` (within 1 question of `rg` at n=100; powering to n=300+ would narrow the CI).
-- **What drove the `+4.0%` recovery (`46% → 50%`)**:
-  1. Expanded English question/pronoun stopwords in `src/munin/fts.py` (`43d85e4`).
-  2. Source-family `event_id` deduplication (`raw_turn` + `okf`) before `LIMIT`, fixing `sess_rank` starvation, and adding distinct query-term coverage reranking (`68717b7`).
-  3. Keyword-centered snippet windows (`<= 1000 chars/hit`) so a single long assistant turn never consumes the entire 1,800-token budget (`ec42400`).
-
----
-
-## 3. LongMemEval-S End-to-End Single-Shot Agent QA (n=25)
-
-To compare against end-to-end QA benchmarks (which pair retrieval with a reader LLM rather than literal substring checks), we evaluated 25 stratified LongMemEval-S cases (5 per category) using **real `haystack_dates`**, a single `munin recall` call (`max_tokens=2000`), and `claude-haiku-5.5` as both Reader and Judge:
-
-| Category (n=5 each) | End-to-End QA Accuracy |
-|---|---:|
-| `knowledge_update` | **80% (4 / 5)** |
-| `information_extraction` | **60% (3 / 5)** |
-| `abstention` | **60% (3 / 5)** |
-| `temporal_reasoning` | **40% (2 / 5)** |
-| `multi_session` | **40% (2 / 5)** |
-| **Overall Single-Shot (n=25)** | **56.0% (14 / 25)** |
-
-**Why single-shot is a lower bound for Coding Agents**: Both *ReFind* (`arXiv:2608.12888`) and Hatchery's [*The bitter lesson for agent memory*](https://hatchery.build/blog/the-bitter-lesson-for-agent-memory) show that single-shot retrieval trails iterative multi-turn agentic search (`recall` + query refinement + `inspect_raw`) by 15–35 points. In live MCP usage, the host coding agent iterates across `list_topics` (L0) → `read_topic` / `recall` (L1) → `inspect_raw` (L2).
+- **Tango Paired Non-Inferiority Gate** (`Munin` lex vs. `rg`, `n = 500`, `margin = -0.05`):
+  - `mean_diff = +0.004` (`+2 / 500` items), 95% CI `[-0.022, +0.030]` → **`PASS`** (**statistically non-inferior to `rg`**, not statistically superior; CI crosses 0, and `knowledge_update` is `-5` items).
+  - Note: Lexical `abstention` (100.0% for both) reflects absence of the target string in recalled snippets, not model-judged refusal; the `n = 470` answerable subset is `38.9%` (`Munin`) vs. `38.5%` (`rg`).
+- **Key Takeaway on 1-Pass vs. Multi-Turn**:
+  - 1-pass `recall` + `haiku-5.5` reaches **72.2%** on `knowledge_update` and **86.7%** on `abstention`, but drops to **14.9%** on `multi_session` (with `information_extraction` at **49.3%**). Separating retrieval loss from reader loss (oracle-evidence + matched-budget multi-turn baselines) remains next work; in production, multi-turn querying is executed by the host agent itself.
 
 ---
 
-## 4. Phase 2 Sleep Consolidation & Decision Classifier
+## 2. Full LoCoMo (10 / 10 Conversations, 1,540 Answerable + 446 Adversarial QA)
 
-Evaluated on 20 labeled consolidation pairs (5 per op, including `prod` vs. `staging` environment boundaries, numeric updates, and negations) using a native System-1 `/v1/systemone` 31B decision model:
+Dataset: `snap-research/locomo` (`data/locomo10.json`, all 10 multi-session dialogues including photo `blip_caption` metadata; note that all 1,986 QA items are clustered within 10 conversations).
+Setup: Single-shot `munin recall` (≤2,000 tokens, zero vector DB) + `claude-haiku-5.5` Reader & Judge.
 
-| Ground-Truth Op | Accuracy | Notes |
-|---|---:|---|
-| `MERGE` | **5 / 5 (100%)** | Complementary details on same topic |
-| `SUPERSEDE` | **5 / 5 (100%)** | Explicit overrides, numeric updates, negations |
-| `APPEND` | **5 / 5 (100%)** | Distinct topics & cross-env (`prod` vs. `staging`) non-overrides |
-| `SKIP` | **4 / 5 (80%)** | 1 richer paraphrase classified as `MERGE` (zero data loss) |
-| **Overall** | **19 / 20 (95.0%)** | **False `SUPERSEDE`: 0 / 20 (0.0%)**, avg **552 ms/pair**, **0 output tokens** |
+| Category | n | `Munin` Single-Shot QA (`haiku-5.5`) |
+|---|---:|---:|
+| Cat 1 (`multi_hop`) | 282 | 27.7% |
+| Cat 2 (`temporal`) | 321 | 45.8% |
+| Cat 3 (`open_domain`) | 96 | 13.5% |
+| Cat 4 (`single_hop`) | 841 | 58.0% |
+| **Headline — Standard Answerable (Cat 1–4)** | **1,540** | **47.1%** |
+| *Separate — Adversarial / Unanswerable (Cat 5)* | *446* | *78.5%* |
 
----
-
-## 5. Honest Limitations & Future Work
-
-1. **Pure Paraphrase / Zero-Overlap Synonyms**: Without an embedding channel, queries sharing zero lexical tokens with stored notes rely on multi-turn agent query reformulation or `list_topics` (L0) browsing.
-2. **Calendar Arithmetic (`temporal_reasoning`)**: Phase 1 resolves relative dates (`yesterday`, `last Friday`) into absolute ISO dates (`YYYY-MM-DD`), which helps chronological recall, but complex multi-hop date arithmetic still relies on the host agent's reasoning.
-3. **End-to-End Multi-Turn Coding Benchmark**: Real-world coding-task transfer (like Continual Learning Bench / personal golden sets) will be measured over accumulated production sessions to validate long-term net task gain.
+**Key Takeaway**: Single-shot lexical `recall` handles `single_hop` (58.0%), `temporal` (45.8%), and `adversarial` abstention (78.5%) cleanly without embeddings, while `multi_hop` (27.7%) and `open_domain` (13.5%) again highlight the ceiling of single-shot retrieval compared to multi-turn agentic search.
 
 ---
 
-## 6. Reproducing Locally
+## 3. Full Continual Learning Bench (`database_exploration / schema_drift`, 40 / 40 Episodes)
 
-```bash
-# Deterministic verifiers + unit tests (zero network)
-uv run pytest -v
+Dataset: `pgasawa/continual-learning-bench` (`schema_drift` schedule: 20 episodes on `products.db` followed by a mid-run database migration + 20 episodes on `products_drifted.db`, `max_queries_per_question = 15`, `seed = 42`, model = `claude-haiku-5.5`).
+Official metric: `reward = 1 - regret / 15` (`regret = exploratory_queries` if correct, else `15`).
 
-# 20-case L1-L4 adversarial poisoning gate (zero network)
-uv run munin eval-poisoning
+| Arm (40 Episodes Each) | Accuracy | Mean Reward | Pre-Drift Reward (Ep 1–20) | Post-Drift Reward (Ep 21–40) | Avg Exploratory SQL Queries |
+|---|---:|---:|---:|---:|---:|
+| **Stateless** (no memory) | 17.5% | 0.1133 | 0.1533 | 0.0733 | 7.92 |
+| **`Munin Raw-Only`** (Layer 1 FTS5 recall) | **22.5% (`+5.0%`)** | **0.1183** | **0.1567** | **0.0800** | 8.38 |
+| **`Munin Raw + Proactive Sleep OKF Injection`** | 10.0% | 0.0683 | 0.1367 | **0.0000** | **6.42 (`-19%`)** |
 
-# Static checks
-uv run ruff check src tests && uv run mypy
-```
+### Key Findings & Caveats
+- **Raw-Only vs. Stateless (small-sample signal, single seed `n = 40`)**: `Munin Raw-Only` solved `9/40` vs. `7/40` episodes (`+0.005` mean reward, with slightly more queries `8.38` vs. `7.92`). On a single seed at low baseline accuracy, this shows non-regression rather than a proven large gain.
+- **Proactive Sleep OKF Wiki injection collapsed post-drift (`0.0000` post-drift reward)**:
+  - Pre-drift (Ep 1–20), proactive injection reduced exploratory queries (`5.80` vs. `9.30` for Stateless Ep 1–20), though pre-drift reward was already slightly lower (`0.1367` vs. `0.1533`).
+  - Post-drift (Ep 21–40), no episode earned positive reward (`0.0000`) even though average queries rose to `~7.04` — showing severe negative transfer when stale schema summaries are unconditionally injected into the prompt.
+  - **Scope caveat**: This run tested **proactive injection** only, not a **pull-only OKF** arm. It conservatively rules out unconditional prompt injection, while pull-only OKF + dependency anchors remain to be benchmarked in a follow-up multi-seed run.
+
+---
+
+## 4. Summary of Honest Findings
+
+1. **What is validated**:
+   - Full 500/500 LongMemEval-S lexical FTS5 **passes the Tango paired non-inferiority gate against `rg`** (`42.6%` vs. `42.2%`, `+2/500`, `PASS`), providing provenance, repo scoping, and incremental indexing without losing lexical coverage.
+   - Single-shot `recall` + `haiku-5.5` achieves **72.2%** on LongMemEval-S `knowledge_update` and **78.5%** on LoCoMo Cat 5 adversarial abstention with zero vector infrastructure.
+   - Unconditional proactive OKF Wiki prompt injection causes severe post-drift negative transfer (`0.0000` post-drift reward on CL-Bench) and is explicitly rejected by Munin's architecture.
+2. **Where headroom & next evaluations lie**:
+   - **Evidence attribution & multi-turn baselines**: Single-hop (`49.3%` LongMemEval-S `information_extraction`, `58.0%` LoCoMo `single_hop`) and multi-session (`14.9%`) need oracle-evidence + matched-budget multi-turn baselines to separate retrieval loss from reader loss.
+   - **Drift-safe OKF**: Pull-only OKF paired with explicit read-time dependency anchors (Git + external schema fingerprints) needs multi-seed verification on CL-Bench and real OMP session replay.
