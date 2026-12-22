@@ -14,6 +14,7 @@ from munin.llm_client import LLMClientError
 from munin.mcp_server import handle_mcp_request
 from munin.probe import build_l0_directory, parse_okf_frontmatter_meta, run_turn_probe
 from munin.runtime import create_runtime
+from munin.store import SqliteMuninRuntime
 
 
 def _write_sample_okf(repo: Path) -> None:
@@ -209,3 +210,170 @@ def test_cli_probe_reads_stdin_json(tmp_path: Path) -> None:
     out = json.loads(proc.stdout)
     assert out["inject"] is False
     assert out["reason"] == "trivial_prompt"
+
+
+def test_e2e_ingest_omp_absolute_cwd_matches_probe_with_leading_slash(tmp_path: Path) -> None:
+    """Regression: ingest_omp strips leading '/' from cwd; probe MUST normalize identically."""
+    sessions_dir = tmp_path / "sessions"
+    sessions_dir.mkdir()
+    abs_cwd = str(tmp_path / "my-repo")
+    s1 = sessions_dir / "sess_abs.jsonl"
+    s1.write_text(
+        json.dumps({"type": "session", "id": "sess_abs", "cwd": abs_cwd})
+        + "\n"
+        + json.dumps(
+            {
+                "type": "message",
+                "id": "m1",
+                "timestamp": "2026-12-21T10:00:00Z",
+                "message": {
+                    "role": "user",
+                    "content": "Resolved istio envoy ratelimit 429 burst in authz-svc",
+                },
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    rt = create_runtime(tmp_path / "data")
+    try:
+        rep = ingest_omp_sessions(sessions_dir, rt, session_file=s1)
+        assert rep.events_ingested == 1
+        # Caller passes raw absolute cwd WITH leading '/' (exact OMP connector shape)
+        probe_res = run_turn_probe(
+            rt,
+            prompt="Check istio envoy ratelimit 429 burst",
+            repo_scope=abs_cwd,
+        )
+        assert probe_res.inject is True
+        assert probe_res.candidate_count >= 1
+    finally:
+        rt.close()
+
+
+def test_read_topic_enforces_repo_scope_acl_and_tombstones(tmp_path: Path) -> None:
+    _write_sample_okf(tmp_path)
+    rt = create_runtime(tmp_path / "data")
+    try:
+        assert isinstance(rt, SqliteMuninRuntime)
+        rt.bind_canonical_repo(tmp_path)
+        # Wrong repo_scope -> denied
+        denied = handle_mcp_request(
+            rt,
+            {
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "tools/call",
+                "params": {"name": "read_topic", "arguments": {"topic": "authz-svc"}},
+            },
+            bound_repo_scope="workspace/other-repo",
+            bound_canonical_repo=tmp_path,
+        )
+        assert denied is not None
+        assert denied["result"]["isError"] is True
+        assert "ACL denied" in denied["result"]["content"][0]["text"]
+
+        # Revoke clm_1 -> read_topic MUST NOT serve tombstoned clm_1 line
+        rt.forget_source("clm_1")
+        allowed = handle_mcp_request(
+            rt,
+            {
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "tools/call",
+                "params": {"name": "read_topic", "arguments": {"topic": "authz-svc"}},
+            },
+            bound_repo_scope="workspace/authz-svc",
+            bound_canonical_repo=tmp_path,
+        )
+        assert allowed is not None
+        assert allowed["result"]["isError"] is False
+        assert "clm_1" not in allowed["result"]["content"][0]["text"]
+    finally:
+        rt.close()
+
+
+def test_malformed_jsonl_does_not_wipe_existing_session_events(tmp_path: Path) -> None:
+    sessions_dir = tmp_path / "sessions"
+    sessions_dir.mkdir()
+    sf = sessions_dir / "sess_guard.jsonl"
+    good = (
+        json.dumps({"type": "session", "id": "sess_guard", "cwd": str(tmp_path / "repo")})
+        + "\n"
+        + json.dumps(
+            {
+                "type": "message",
+                "id": "m1",
+                "timestamp": "2026-12-21T10:00:00Z",
+                "message": {"role": "user", "content": "Important production deployment note"},
+            }
+        )
+        + "\n"
+    )
+    sf.write_text(good, encoding="utf-8")
+
+    rt = create_runtime(tmp_path / "data")
+    try:
+        r1 = ingest_omp_sessions(sessions_dir, rt, session_file=sf)
+        assert r1.events_ingested == 1
+
+        # Simulate half-written corrupt tail line -> must fail safely WITHOUT deleting m1
+        sf.write_text(good + '{"type":"message","id":"m2","truncated', encoding="utf-8")
+        r2 = ingest_omp_sessions(sessions_dir, rt, session_file=sf)
+        assert len(r2.failed_files) == 1
+
+        resp = rt.recall(
+            __import__("munin.contracts", fromlist=["RecallRequest"]).RecallRequest(
+                queries=("production deployment",),
+                max_tokens=1000,
+            )
+        )
+        assert len(resp.hits) == 1
+        assert resp.hits[0].rank == 1
+    finally:
+        rt.close()
+
+
+def test_rebuild_from_repo_restores_okf_layer_docs(tmp_path: Path) -> None:
+    from munin.contracts import RecallRequest
+
+    canon = tmp_path / "canon"
+    raw_dir = canon / "raw" / "m1" / "2026-12"
+    raw_dir.mkdir(parents=True)
+    ev = RawEvent(
+        event_id=compute_event_id("omp", "s_okf", "1"),
+        session_id="s_okf",
+        user_turn_id="u1",
+        seq_no=1,
+        machine_id="m1",
+        repo_scope="workspace/demo",
+        origin="user_direct",
+        trust="high",
+        event_ts="2026-12-21T10:00:00+00:00",
+        observed_at="2026-12-21T10:00:00+00:00",
+        role="user",
+        text="Original raw transcript about database tuning",
+        raw_ref="raw/m1/2026-12/s_okf_part001.jsonl#1",
+    )
+    import dataclasses
+
+    (raw_dir / "s_okf_part001.jsonl").write_text(
+        json.dumps(dataclasses.asdict(ev)) + "\n", encoding="utf-8"
+    )
+    (canon / "okf").mkdir(parents=True)
+    (canon / "okf" / "demo.md").write_text(
+        f'---\nupdated_at: "2026-12-21T11:00:00Z"\nclaims:\n  - claim_id: "clm_okf1"\n    source_event_id: "{ev.event_id}"\n    summary: "PostgreSQL autovacuum threshold raised for telemetry"\n---\n# demo\n',
+        encoding="utf-8",
+    )
+
+    rt = create_runtime(tmp_path / "rebuilt_db")
+    try:
+        rep = rt.rebuild_from_repo(canon)
+        assert rep.restored_events == 1
+        # Query term 'autovacuum' exists ONLY in OKF summary, NOT in raw_events text!
+        resp = rt.recall(RecallRequest(queries=("autovacuum",), repo_scope="workspace/demo"))
+        assert len(resp.hits) == 1
+        assert resp.hits[0].event_id == ev.event_id
+    finally:
+        rt.close()

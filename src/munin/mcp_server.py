@@ -11,7 +11,8 @@ from typing import IO, Any
 
 from munin import __version__
 from munin.contracts import MuninRuntimeProtocol, RecallRequest
-from munin.probe import parse_okf_frontmatter_meta
+from munin.probe import _scope_matches, parse_okf_frontmatter_meta
+from munin.store import SqliteMuninRuntime
 
 _MCP_INSTRUCTIONS = (
     "Munin provides read-only local coding memory (L0 list_topics -> L1 read_topic/recall -> L2 inspect_raw). "
@@ -300,7 +301,24 @@ def handle_mcp_request(
                     },
                 )
             raw_md = page_path.read_text(encoding="utf-8")
-            updated_at, claim_count, _ = parse_okf_frontmatter_meta(raw_md)
+            updated_at, claim_count, repo_tags = parse_okf_frontmatter_meta(raw_md)
+            if bound_repo_scope is not None and not _scope_matches(bound_repo_scope, repo_tags):
+                return _jsonrpc_result(
+                    req_id,
+                    {
+                        "content": [{"type": "text", "text": "repo_scope ACL denied"}],
+                        "isError": True,
+                    },
+                )
+            if isinstance(runtime, SqliteMuninRuntime):
+                tombstones = runtime.load_tombstones(bound_canonical_repo)
+                if tombstones and any(tid in raw_md for tid in tombstones):
+                    filtered_lines = [
+                        ln
+                        for ln in raw_md.splitlines()
+                        if not any(tid in ln for tid in tombstones)
+                    ]
+                    raw_md = "\n".join(filtered_lines) + "\n"
             banner = (
                 f"<!-- munin: topic={topic_arg.strip()} updated_at={updated_at} claims={claim_count} | "
                 "HISTORICAL SUMMARY: verify against current code/DB before acting -->\n"

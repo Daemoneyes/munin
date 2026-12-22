@@ -200,6 +200,21 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.print_help()
         return 0
 
+    for attr in (
+        "data_dir",
+        "canonical_repo",
+        "worktree_root",
+        "sessions_dir",
+        "session_file",
+        "config",
+        "repo_root",
+        "omp_sessions",
+        "proposal",
+    ):
+        val = getattr(args, attr, None)
+        if isinstance(val, Path):
+            setattr(args, attr, val.expanduser())
+
     if args.command == "doctor":
         report = run_doctor(config_path=args.config, omp_sessions_dir=args.omp_sessions)
         if args.json:

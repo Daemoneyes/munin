@@ -134,14 +134,23 @@ def _scan_okf_topics(canonical_repo_root: Path) -> list[TopicMeta]:
     return metas
 
 
-def _scope_matches(repo_scope: str | None, repo_tags: tuple[str, ...]) -> bool:
+def normalize_repo_scope(repo_scope: str | None) -> str | None:
+    """Canonical repo_scope matching `ingest_omp._derive_repo_scope` (no leading/trailing '/')."""
     if not repo_scope:
+        return None
+    cleaned = repo_scope.strip().replace("\\", "/").strip("/")
+    return cleaned or None
+
+
+def _scope_matches(repo_scope: str | None, repo_tags: tuple[str, ...]) -> bool:
+    norm = normalize_repo_scope(repo_scope)
+    if not norm:
         return False
-    norm = repo_scope.strip().rstrip("/").lower()
-    tail = norm.rsplit("/", 1)[-1]
+    norm_low = norm.lower()
+    tail = norm_low.rsplit("/", 1)[-1]
     for tag in repo_tags:
-        t = tag.strip().rstrip("/").lower()
-        if t in (norm, tail) or t.endswith(f"/{tail}"):
+        t = (normalize_repo_scope(tag) or "").lower()
+        if t in (norm_low, tail) or t.endswith(f"/{tail}"):
             return True
     return False
 
@@ -297,17 +306,20 @@ def run_turn_probe(
     if _is_trivial_prompt(prompt):
         return ProbeResult(False, "trivial_prompt", None, None, "", 0)
 
+    norm_scope = normalize_repo_scope(repo_scope)
     resp = runtime.recall(
         RecallRequest(
             queries=(prompt[:400],),
-            repo_scope=repo_scope,
+            repo_scope=norm_scope,
             max_tokens=600,
         )
     )
     if not resp.hits:
         return ProbeResult(False, "no_fts_hits", None, None, "", 0)
 
-    top_hits = resp.hits[: max(1, min(max_pointers, 5))]
+    # recall() returns hits chronologically; sort by relevance rank before selecting top pointers!
+    by_relevance = tuple(sorted(resp.hits, key=lambda h: h.rank if h.rank > 0 else 9999))
+    top_hits = by_relevance[: max(1, min(max_pointers, 5))]
     cand_lines = [
         f"- [{h.event_ts[:10]}] (session {h.session_id}) {h.snippet[:180].replace(chr(10), ' ')}"
         for h in top_hits

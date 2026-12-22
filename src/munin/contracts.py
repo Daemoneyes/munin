@@ -136,6 +136,7 @@ class RecallHit:
     superseded_by: str | None = None
     supersede_reason: str | None = None
     stale_code_warning: str | None = None
+    rank: int = 0
 
 
 @dataclass(frozen=True)

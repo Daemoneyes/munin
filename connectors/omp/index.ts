@@ -92,7 +92,7 @@ function runMunin(subArgs: string[], stdinPayload: string | null, timeoutMs: num
 
 function normalizeRepoScope(cwd?: string): string {
 	const target = resolve(cwd || process.cwd());
-	return target.replace(/\/+$/, "");
+	return target.replace(/^\/+|\/+$/g, "");
 }
 
 function findLatestMainSessionFile(sessionsRoot: string): string | null {
@@ -149,6 +149,9 @@ export default function (pi: ExtensionAPI): void {
 		const { cmd, args } = resolveMuninCmd(subArgs);
 		try {
 			const child = spawn(cmd, args, { detached: true, stdio: "ignore" });
+			child.on("error", () => {
+				// fail-open: prevent unhandled async 'error' events from crashing OMP
+			});
 			child.unref();
 		} catch {
 			// fail-open: never disrupt OMP loop

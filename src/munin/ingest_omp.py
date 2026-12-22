@@ -8,7 +8,9 @@ import fcntl
 import hashlib
 import json
 import re
+import shutil
 import socket
+import subprocess
 from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -34,8 +36,55 @@ from munin.store import SqliteMuninRuntime
 MAX_CANONICAL_CHUNK_BYTES = 512 * 1024
 
 _MUNIN_TOOL_NAMES: frozenset[str] = frozenset(
-    {"recall", "inspect_raw", "munin_recall", "munin_inspect_raw"}
+    {
+        "recall",
+        "inspect_raw",
+        "list_topics",
+        "read_topic",
+        "munin_recall",
+        "munin_inspect_raw",
+        "munin_list_topics",
+        "munin_read_topic",
+    }
 )
+_GIT_HEAD_CACHE: dict[str, str | None] = {}
+
+
+def _resolve_git_head_sha(cwd: str) -> str | None:
+    """Best-effort, bounded-timeout safe `git rev-parse HEAD` for a session cwd."""
+    if not cwd:
+        return None
+    if cwd in _GIT_HEAD_CACHE:
+        return _GIT_HEAD_CACHE[cwd]
+    cwd_path = Path(cwd)
+    git_bin = shutil.which("git")
+    if git_bin is None or not cwd_path.is_dir():
+        _GIT_HEAD_CACHE[cwd] = None
+        return None
+    try:
+        proc = subprocess.run(  # noqa: S603
+            [
+                git_bin,
+                "-c",
+                "core.fsmonitor=false",
+                "-c",
+                "core.autocrlf=false",
+                "-C",
+                str(cwd_path),
+                "rev-parse",
+                "HEAD",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=0.5,
+            check=False,
+        )
+        sha = proc.stdout.strip() if proc.returncode == 0 else ""
+        res = sha if len(sha) >= 7 and not sha.startswith("-") else None
+    except (subprocess.TimeoutExpired, OSError):
+        res = None
+    _GIT_HEAD_CACHE[cwd] = res
+    return res
 _EXTERNAL_TOOL_NAMES: frozenset[str] = frozenset(
     {"web_search", "browser", "fetch", "webfetch", "web_fetch"}
 )
@@ -258,6 +307,7 @@ def parse_omp_session_file(
     *,
     machine_id: str | None = None,
     default_repo_scope: str = "unknown/repo",
+    strict_json: bool = False,
 ) -> list[RawEvent]:
     """Parse one OMP main-session JSONL file into redacted RawEvents on the active branch."""
     host = sanitize_path_component(machine_id or socket.gethostname(), fallback="local")
@@ -267,6 +317,7 @@ def parse_omp_session_file(
     raw_nodes: list[dict[str, Any]] = []
     session_id = session_path.stem
     repo_scope = default_repo_scope
+    session_cwd = ""
     session_ts = now_iso
     session_active_leaf_id: str | None = None
 
@@ -278,6 +329,8 @@ def parse_omp_session_file(
             try:
                 obj = json.loads(stripped)
             except json.JSONDecodeError:
+                if strict_json:
+                    raise
                 continue
             if not isinstance(obj, dict):
                 continue
@@ -289,6 +342,7 @@ def parse_omp_session_file(
                 if isinstance(obj.get("id"), str) and obj["id"]:
                     session_id = obj["id"]
                 if isinstance(obj.get("cwd"), str) and obj["cwd"]:
+                    session_cwd = obj["cwd"]
                     repo_scope = _derive_repo_scope(obj["cwd"], default_repo_scope)
                 if isinstance(obj.get("timestamp"), str) and obj["timestamp"]:
                     session_ts = obj["timestamp"]
@@ -299,6 +353,7 @@ def parse_omp_session_file(
             raw_nodes.append(obj)
 
     active_ids = _resolve_active_branch_ids(raw_nodes, session_active_leaf_id)
+    git_head_sha = _resolve_git_head_sha(session_cwd)
 
     events: list[RawEvent] = []
     tool_call_index: dict[str, tuple[str, dict[str, Any]]] = {}
@@ -374,6 +429,7 @@ def parse_omp_session_file(
                 seq_no=seq_no,
                 machine_id=host,
                 repo_scope=repo_scope,
+                git_head_sha=git_head_sha,
                 touched_files=merged_touched,
                 origin=origin,
                 trust=trust,
@@ -574,7 +630,7 @@ def ingest_omp_sessions(
                     continue
             scanned += 1
             try:
-                events = parse_omp_session_file(path, machine_id=host)
+                events = parse_omp_session_file(path, machine_id=host, strict_json=True)
                 live_events = [
                     ev
                     for ev in events

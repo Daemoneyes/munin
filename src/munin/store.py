@@ -943,6 +943,9 @@ class SqliteMuninRuntime:
             raw_row = row_by_id.get(ev_id)
             if raw_row is None:
                 continue
+            # End-to-end repo_scope ACL check on the actual backing raw_event row.
+            if req.repo_scope is not None and str(raw_row["repo_scope"]) != req.repo_scope:
+                continue
             status, sup_by, reason = self._claim_state_for_event(ev_id)
             if status == "revoked":
                 continue
@@ -1008,7 +1011,7 @@ class SqliteMuninRuntime:
         used_tokens = _approx_tokens(UNTRUSTED_DATA_BANNER)
         consumed = 0
 
-        for _, row, status, sup_by, reason in paged:
+        for rel_rank, (_, row, status, sup_by, reason) in enumerate(paged, start=offset + 1):
             ev_id = str(row["event_id"])
             raw_text = str(row["text"])
             if status == "deprecated" and not req.include_superseded:
@@ -1039,6 +1042,7 @@ class SqliteMuninRuntime:
                 superseded_by=sup_by,
                 supersede_reason=reason,
                 stale_code_warning=stale_warning,
+                rank=rel_rank,
             )
             hit_tokens = _hit_token_cost(hit)
             if selected_hits and used_tokens + hit_tokens > req.max_tokens:
@@ -1060,6 +1064,7 @@ class SqliteMuninRuntime:
                     superseded_by=hit.superseded_by,
                     supersede_reason=hit.supersede_reason,
                     stale_code_warning=hit.stale_code_warning,
+                    rank=hit.rank,
                 )
                 hit_tokens = _hit_token_cost(hit)
 
@@ -1262,6 +1267,80 @@ class SqliteMuninRuntime:
                     if link.event_id in restored_event_ids:
                         self._upsert_claim_source_in_tx(link)
 
+    def _reindex_okf_pages_in_tx(
+        self,
+        repo_root: Path,
+        tombstones: set[str],
+        restored_event_ids: set[str],
+    ) -> None:
+        """Restore `layer='okf'` FTS5 documents from `<repo_root>/okf/**/*.md` YAML frontmatter."""
+        okf_dir = (repo_root / "okf").resolve()
+        if not okf_dir.is_dir() or not okf_dir.is_relative_to(repo_root):
+            return
+        claim_re = re.compile(
+            r'-\s+claim_id:\s*"?([^"\n]+)"?.*?'
+            r'source_event_id:\s*"?([^"\n]+)"?.*?'
+            r'summary:\s*"?([^\n]+)"?',
+            re.DOTALL,
+        )
+        for md_path in sorted(okf_dir.rglob("*.md")):
+            if md_path.is_symlink() or md_path.name == "index.md":
+                continue
+            try:
+                text = md_path.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            if not text.startswith("---\n"):
+                continue
+            end_idx = text.find("\n---", 4)
+            if end_idx == -1:
+                continue
+            fm = text[4:end_idx]
+            for m in claim_re.finditer(fm):
+                cid = m.group(1).strip().strip('"')
+                eid = m.group(2).strip().strip('"')
+                summary = m.group(3).strip().strip('"')
+                if not cid or not eid or not summary:
+                    continue
+                if cid in tombstones or eid in tombstones or eid not in restored_event_ids:
+                    continue
+                row = self._conn.execute(
+                    "SELECT session_id, repo_scope, event_ts, origin, trust FROM raw_events WHERE event_id = ?;",
+                    (eid,),
+                ).fetchone()
+                if row is None:
+                    continue
+                clean_summary = pre_redact(summary)
+                norm_summary = normalize_search_text(clean_summary)
+                if not norm_summary:
+                    continue
+                self._conn.execute(
+                    """
+                    INSERT INTO memory_docs (
+                        doc_id, event_id, session_id, repo_scope, layer,
+                        event_ts, status, origin, trust, body, search_text
+                    ) VALUES (?, ?, ?, ?, 'okf', ?, 'active', ?, ?, ?, ?)
+                    ON CONFLICT(doc_id) DO UPDATE SET
+                        event_id = excluded.event_id,
+                        session_id = excluded.session_id,
+                        repo_scope = excluded.repo_scope,
+                        event_ts = excluded.event_ts,
+                        body = excluded.body,
+                        search_text = excluded.search_text;
+                    """,
+                    (
+                        f"okf:{cid}",
+                        eid,
+                        str(row["session_id"]),
+                        str(row["repo_scope"]),
+                        str(row["event_ts"]),
+                        str(row["origin"]),
+                        str(row["trust"]),
+                        clean_summary,
+                        norm_summary,
+                    ),
+                )
+
     def rebuild_from_repo(self, repo_root: Path) -> RebuildReport:
         resolved_root = repo_root.resolve()
         raw_dir = resolved_root / "raw"
@@ -1306,6 +1385,7 @@ class SqliteMuninRuntime:
                         restored += 1
 
             self._replay_claim_sources_manifest(resolved_root, tombstones, seen_event_ids)
+            self._reindex_okf_pages_in_tx(resolved_root, tombstones, seen_event_ids)
             self._conn.commit()
         except Exception:
             self._conn.rollback()
