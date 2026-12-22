@@ -806,8 +806,10 @@ class SqliteMuninRuntime:
                 tok for tok in normalize_search_text(q).split() if tok not in _EN_STOPWORDS
             }
             stages = build_relaxed_fts_queries(q)
-            matched_for_query: list[sqlite3.Row] = []
-            stage_weight = 1.0
+            # Union across relaxation stages until >=8 distinct sessions are found so a single
+            # strict-AND hit in an older session never starves newer/updated partial-match sessions.
+            merged_rows: dict[str, tuple[sqlite3.Row, float]] = {}
+            seen_stage_sessions: set[str] = set()
             for expr, weight in stages:
                 sql = (
                     "WITH fts_hits AS MATERIALIZED ( "  # noqa: S608
@@ -836,36 +838,39 @@ class SqliteMuninRuntime:
                 rows = self._conn.execute(
                     sql, [expr, *where_params, _LEXICAL_BUCKET_LIMIT * 4]
                 ).fetchall()
-                if rows:
-                    matched_for_query = rows
-                    stage_weight = weight
+                for row in rows:
+                    ev_id = str(row["event_id"])
+                    seen_stage_sessions.add(str(row["session_id"]))
+                    if ev_id not in merged_rows:
+                        merged_rows[ev_id] = (row, weight)
+                if len(seen_stage_sessions) >= 8:
                     break
 
             # Rerank fetched candidates by distinct content-token coverage + BM25 rank + OKF boost
-            reranked: list[tuple[float, str, int]] = []
+            reranked: list[tuple[float, str, float]] = []
             denom = max(1, len(q_content_tokens))
-            for bm25_rank, row in enumerate(matched_for_query, start=1):
+            for bm25_rank, (row, row_weight) in enumerate(merged_rows.values(), start=1):
                 ev_id = str(row["event_id"])
                 sess_rank = int(row["sess_rank"])
                 has_okf = int(row["has_okf"])
                 doc_tokens = set(str(row["search_text"]).split())
                 coverage = len(doc_tokens & q_content_tokens) / denom
-                dedup_factor = 1.0 if sess_rank == 1 else (0.85 if sess_rank == 2 else 0.65)
+                dedup_factor = 1.0 if sess_rank == 1 else (0.85 if sess_rank == 2 else 0.70)
                 okf_boost = 1.08 if has_okf else 1.0
                 combined = (
-                    stage_weight
+                    row_weight
                     * dedup_factor
                     * okf_boost
                     * (coverage * 0.70 + (1.0 / (_RRF_K + bm25_rank)) * 18.0)
                 )
-                reranked.append((combined, ev_id, sess_rank))
+                reranked.append((combined, ev_id, row_weight))
 
             reranked.sort(key=lambda x: x[0], reverse=True)
-            for final_rank, (score_val, ev_id, _sr) in enumerate(
+            for final_rank, (score_val, ev_id, row_weight) in enumerate(
                 reranked[: _LEXICAL_BUCKET_LIMIT * 2], start=1
             ):
                 event_rrf[ev_id] = event_rrf.get(ev_id, 0.0) + score_val + (
-                    stage_weight / (_RRF_K + final_rank)
+                    row_weight / (_RRF_K + final_rank)
                 )
 
         lexical_ids = [
@@ -959,7 +964,37 @@ class SqliteMuninRuntime:
             )
             scored.append((final_score, raw_row, status, sup_by, reason))
 
+        # Gentle recency tie-breaker ONLY on high-overlap hits (overlap >= 0.4) so single-token
+        # incidental matches in recent sessions never outrank strong earlier evidence.
+        if len(scored) > 1 and all_query_tokens:
+            sorted_ts = sorted({str(item[1]["event_ts"]) for item in scored})
+            ts_denom = max(1, len(sorted_ts) - 1)
+            ts_rank = {ts: idx / ts_denom for idx, ts in enumerate(sorted_ts)}
+            adjusted: list[tuple[float, sqlite3.Row, ClaimStatus, str | None, str | None]] = []
+            for sc, r, st, sb, rsn in scored:
+                doc_toks = set(normalize_search_text(str(r["text"])).split())
+                ov = len(doc_toks & all_query_tokens) / max(1, len(all_query_tokens))
+                bonus = 0.03 * ts_rank.get(str(r["event_ts"]), 0.0) if ov >= 0.4 else 0.0
+                adjusted.append((sc + bonus, r, st, sb, rsn))
+            scored = adjusted
+
         scored.sort(key=lambda item: item[0], reverse=True)
+
+        # Cross-session diversity: <=2 hits/session in primary pass, hard cap <=3 hits/session
+        # overall so one verbose or recent session never floods the token budget.
+        primary: list[tuple[float, sqlite3.Row, ClaimStatus, str | None, str | None]] = []
+        overflow: list[tuple[float, sqlite3.Row, ClaimStatus, str | None, str | None]] = []
+        sess_counts: dict[str, int] = {}
+        for item in scored:
+            sid = str(item[1]["session_id"])
+            cnt = sess_counts.get(sid, 0)
+            if cnt < 2:
+                primary.append(item)
+                sess_counts[sid] = cnt + 1
+            elif cnt < 3:
+                overflow.append(item)
+                sess_counts[sid] = cnt + 1
+        scored = primary + overflow
 
         offset = 0
         if req.cursor is not None:

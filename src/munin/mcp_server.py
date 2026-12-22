@@ -11,6 +11,14 @@ from typing import IO, Any
 
 from munin import __version__
 from munin.contracts import MuninRuntimeProtocol, RecallRequest
+from munin.probe import parse_okf_frontmatter_meta
+
+_MCP_INSTRUCTIONS = (
+    "Munin provides read-only local coding memory (L0 list_topics -> L1 read_topic/recall -> L2 inspect_raw). "
+    "For cross-session or historical questions, run iterative recall queries with aliases and verify key hits via inspect_raw. "
+    "DRIFT RULE: Treat OKF Wiki pages and recalled snippets as historical leads, NOT live ground truth. "
+    "Always verify file paths, symbols, SQL schemas, and configs against the current codebase/environment before acting."
+)
 
 MCP_PROTOCOL_VERSION = "2024-11-05"
 _MIN_TOKENS = 64
@@ -228,6 +236,7 @@ def handle_mcp_request(
                 "protocolVersion": MCP_PROTOCOL_VERSION,
                 "capabilities": {"tools": {}},
                 "serverInfo": {"name": "munin", "version": __version__},
+                "instructions": _MCP_INSTRUCTIONS,
             },
         )
 
@@ -290,10 +299,16 @@ def handle_mcp_request(
                         "isError": True,
                     },
                 )
+            raw_md = page_path.read_text(encoding="utf-8")
+            updated_at, claim_count, _ = parse_okf_frontmatter_meta(raw_md)
+            banner = (
+                f"<!-- munin: topic={topic_arg.strip()} updated_at={updated_at} claims={claim_count} | "
+                "HISTORICAL SUMMARY: verify against current code/DB before acting -->\n"
+            )
             return _jsonrpc_result(
                 req_id,
                 {
-                    "content": [{"type": "text", "text": page_path.read_text(encoding="utf-8")}],
+                    "content": [{"type": "text", "text": banner + raw_md}],
                     "isError": False,
                 },
             )

@@ -25,6 +25,7 @@ from munin.eval.runner import run_poisoning_gate
 from munin.extractor import run_phase1_extraction
 from munin.ingest_omp import ingest_omp_sessions
 from munin.mcp_server import serve_stdio
+from munin.probe import build_l0_directory, run_turn_probe
 from munin.runtime import create_runtime
 from munin.store import SqliteMuninRuntime
 
@@ -61,6 +62,36 @@ def build_parser() -> argparse.ArgumentParser:
     )
     ingest_parser.add_argument("--data-dir", type=Path, default=None)
     ingest_parser.add_argument("--canonical-repo", type=Path, default=None)
+    ingest_parser.add_argument(
+        "--session-file",
+        type=Path,
+        default=None,
+        help="Fast incremental ingest of a single dirty OMP session JSONL file.",
+    )
+
+    l0_parser = subparsers.add_parser(
+        "l0-index",
+        help="Emit <=200-token L0 topic directory pointers for IDE session start (no concrete facts).",
+    )
+    l0_parser.add_argument("--canonical-repo", type=Path, required=True)
+    l0_parser.add_argument("--repo-scope", default=None)
+    l0_parser.add_argument("--max-topics", type=int, default=6)
+
+    probe_parser = subparsers.add_parser(
+        "probe",
+        help="Run per-turn local FTS5 + [decision] pointer gatekeeper (reads JSON from stdin, never argv).",
+    )
+    probe_parser.add_argument("--data-dir", type=Path, default=None)
+    probe_parser.add_argument("--canonical-repo", type=Path, default=None)
+    probe_parser.add_argument("--config", type=Path, default=None)
+    probe_parser.add_argument(
+        "--decision-timeout",
+        type=float,
+        default=1.5,
+        help="Hard timeout in seconds for the online [decision] classifier (default: 1.5s).",
+    )
+    probe_parser.add_argument("--min-confidence", type=float, default=0.65)
+    probe_parser.add_argument("--max-pointers", type=int, default=3)
 
     recall_parser = subparsers.add_parser(
         "recall",
@@ -185,6 +216,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 args.sessions_dir,
                 rt,
                 canonical_repo_root=args.canonical_repo,
+                session_file=args.session_file,
             )
             print(json.dumps(dataclasses.asdict(rep), ensure_ascii=False))
             return 1 if rep.failed_files else 0
@@ -356,6 +388,48 @@ def main(argv: Sequence[str] | None = None) -> int:
                 expected_digest=args.digest,
             )
             print(json.dumps({"approved": str(args.proposal), "linked_claims": linked}))
+            return 0
+        finally:
+            rt.close()
+
+    if args.command == "l0-index":
+        card = build_l0_directory(
+            args.canonical_repo,
+            repo_scope=args.repo_scope,
+            max_topics=args.max_topics,
+        )
+        if card:
+            print(card)
+        return 0
+
+    if args.command == "probe":
+        raw_in = sys.stdin.read().strip()
+        if not raw_in:
+            print(json.dumps({"inject": False, "reason": "empty_stdin", "pointer_text": ""}))
+            return 0
+        try:
+            payload = json.loads(raw_in)
+        except json.JSONDecodeError:
+            print(json.dumps({"inject": False, "reason": "invalid_json", "pointer_text": ""}))
+            return 0
+        prompt = str(payload.get("prompt", "")).strip()
+        repo_scope = payload.get("repo_scope")
+        scope_str = str(repo_scope) if isinstance(repo_scope, str) and repo_scope.strip() else None
+
+        cfg = load_config(config_path=args.config, canonical_repo_root=args.canonical_repo)
+        rt = create_runtime(args.data_dir)
+        try:
+            res = run_turn_probe(
+                rt,
+                prompt=prompt,
+                repo_scope=scope_str,
+                canonical_repo_root=args.canonical_repo,
+                decision_endpoint=cfg.decision,
+                decision_timeout_s=max(0.2, float(args.decision_timeout)),
+                min_confidence=float(args.min_confidence),
+                max_pointers=int(args.max_pointers),
+            )
+            print(json.dumps(dataclasses.asdict(res), ensure_ascii=False))
             return 0
         finally:
             rt.close()

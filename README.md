@@ -142,9 +142,45 @@ uv run munin sleep \
 }
 ```
 
-### Verification, Benchmarks & Quality Gates
+---
 
-See **[BENCHMARKS.md](./BENCHMARKS.md)** for full, reproducible evaluation results (116/116 contract verifiers, 20/20 adversarial poisoning gate, 95% System-1 decision accuracy with 0% false `SUPERSEDE`, and stratified LongMemEval-S retrieval + end-to-end QA numbers).
+## 6. OMP Connector Setup & Configuration Linkage
+
+Munin integrates with **OMP** through **two thin, complementary layers** (and shares the exact same `munin mcp` / `munin l0-index` / `munin probe` core with other IDEs such as OpenCode, VS Code / Copilot, and Claude Code):
+
+1. **Read-Only MCP (`~/.omp/agent/mcp.json`)** — exposes `list_topics` (L0), `read_topic` / `recall` (L1), and `inspect_raw` (L2). The host agent runs multi-turn retrieval directly and verifies recalled leads against live code/DB state.
+2. **Thin OMP Extension (`~/.omp/agent/extensions/munin-connector/index.ts`)** — zero concrete fact injection:
+   - **Session start**: runs `munin l0-index` to surface a `<=200`-token topic directory card.
+   - **Every user turn (`before_agent_start`)**: pipes `{prompt, repo_scope}` via `stdin` (never `argv`) to `munin probe`, which runs `<5ms` local FTS5 pre-filtering + your `[decision]` classifier (`config.toml`, default timeout `1.5s` for cross-region internal servers) and injects `<=120`-token **navigation pointers** (`topic` / date / `event_id`) **only** when approved.
+   - **Turn end / shutdown (`agent_end`, `session_shutdown`)**: asynchronously runs single-file `munin ingest-omp --session-file <path>` (zero LLM, `flock`-serialized) so same-day sessions become searchable within seconds.
+
+### How the Config Files Connect
+
+| File | Role | Key Shared Paths / Settings |
+|---|---|---|
+| `<canonical_repo>/config.toml` | Model endpoints (`[distiller]`, `[decision]`, `[writer]`) | `[decision]` is reused both by nightly `munin sleep` and online `munin probe` |
+| `~/.omp/agent/mcp.json` | Mounts read-only `munin mcp` | `--data-dir` and `--canonical-repo` MUST point to the same directories as the extension |
+| `~/.omp/agent/extensions/munin-connector/index.ts` | Auto-discovered OMP runtime connector | Copy from `connectors/omp/index.ts` (**do NOT** also add it to `~/.omp/agent/config.yml` or hooks will fire twice) |
+| Optional `launchd` / `cron` (`23:00`) | Nightly `munin sleep` | Runs full OKF consolidation & Wiki update using the same `--data-dir` & `--canonical-repo` |
+
+### Install the OMP Connector
+
+```bash
+mkdir -p ~/.omp/agent/extensions/munin-connector
+cp connectors/omp/index.ts ~/.omp/agent/extensions/munin-connector/index.ts
+```
+
+Optional environment overrides (defaults work out of the box when using `~/.local/share/munin` and `~/munin-memory`):
+- `MUNIN_REPO_DIR`: path to your local `munin` checkout (or set `MUNIN_BIN` if installed globally).
+- `MUNIN_DATA_DIR`: SQLite state directory (default: `~/.local/share/munin`).
+- `MUNIN_CANONICAL_REPO`: Git memory repository containing `okf/` and `config.toml` (default: `~/munin-memory`).
+- `MUNIN_DECISION_TIMEOUT`: online `[decision]` gatekeeper timeout in seconds (default: `1.5`).
+
+---
+
+### Verification & Public Benchmarks
+
+See **[BENCHMARKS.md](./BENCHMARKS.md)** for full-scale third-party public benchmark results (full **LongMemEval-S** 500/500, full **LoCoMo** 10 dialogues / 1,540+446 QA, and full **Continual Learning Bench** `schema_drift` 40/40 × 3 arms).
 
 ```bash
 uv run ruff check src tests

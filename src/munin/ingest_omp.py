@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
+import fcntl
 import hashlib
 import json
 import re
 import socket
+from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -503,70 +506,104 @@ def write_canonical_chunks(
     return written, updated_events
 
 
+@contextlib.contextmanager
+def _ingest_lock(lock_path: Path | None) -> Iterator[None]:
+    """Advisory file lock to serialize concurrent single-file ingests across OMP windows."""
+    if lock_path is None:
+        yield
+        return
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with lock_path.open("a+", encoding="utf-8") as fh:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+
 def ingest_omp_sessions(
     sessions_dir: Path,
     runtime: MuninRuntimeProtocol,
     *,
     canonical_repo_root: Path | None = None,
     machine_id: str | None = None,
+    session_file: Path | None = None,
 ) -> IngestReport:
-    """Scan OMP main-session JSONLs, filter tombstones, write <=512 KiB chunks, and sync live DB."""
+    """Scan OMP main-session JSONLs (or one dirty session_file), write <=512 KiB chunks, and sync DB."""
     scanned = 0
     ingested = 0
     chunks_written: list[str] = []
     skipped: list[str] = []
     failed: list[str] = []
 
-    if not sessions_dir.is_dir():
-        return IngestReport(0, 0, (), (), ())
+    if session_file is not None:
+        if not session_file.is_file():
+            return IngestReport(0, 0, (), (), ())
+        candidate_paths = [session_file]
+    else:
+        if not sessions_dir.is_dir():
+            return IngestReport(0, 0, (), (), ())
+        candidate_paths = sorted(sessions_dir.rglob("*.jsonl"))
 
     resolved_canonical = canonical_repo_root.resolve() if canonical_repo_root is not None else None
-    tombstones: set[str] = set()
+    lock_path: Path | None = None
     if isinstance(runtime, SqliteMuninRuntime):
-        if resolved_canonical is not None:
-            runtime.bind_canonical_repo(resolved_canonical)
-        tombstones = runtime.load_tombstones(resolved_canonical)
+        lock_path = runtime.data_dir / ".ingest.lock"
 
-    host = sanitize_path_component(machine_id or socket.gethostname(), fallback="local")
-
-    for path in sorted(sessions_dir.rglob("*.jsonl")):
-        if not path.is_file():
-            continue
-        rel = str(path.relative_to(sessions_dir))
-        if not is_main_omp_session_file(sessions_dir, path):
-            skipped.append(rel)
-            continue
-        scanned += 1
-        try:
-            events = parse_omp_session_file(path, machine_id=host)
-            live_events = [
-                ev
-                for ev in events
-                if ev.event_id not in tombstones and ev.session_id not in tombstones
-            ]
-            session_id = events[0].session_id if events else path.stem
+    with _ingest_lock(lock_path):
+        tombstones: set[str] = set()
+        if isinstance(runtime, SqliteMuninRuntime):
             if resolved_canonical is not None:
-                if live_events:
-                    written, live_events = write_canonical_chunks(
-                        live_events, repo_root=resolved_canonical
-                    )
-                    chunks_written.extend(str(p.relative_to(resolved_canonical)) for p in written)
-                else:
-                    # Clean stale chunks if active branch became empty or fully tombstoned.
-                    chunk_key = _session_chunk_key(session_id)
-                    machine_dir = (resolved_canonical / "raw" / host).resolve()
-                    if machine_dir.is_dir():
-                        for stale in machine_dir.glob(f"*/{chunk_key}_part*.jsonl"):
-                            stale.unlink()
+                runtime.bind_canonical_repo(resolved_canonical)
+            tombstones = runtime.load_tombstones(resolved_canonical)
 
-            if isinstance(runtime, SqliteMuninRuntime):
-                ingested += runtime.replace_session_events(session_id, host, live_events)
+        host = sanitize_path_component(machine_id or socket.gethostname(), fallback="local")
+
+        for path in candidate_paths:
+            if not path.is_file():
+                continue
+            if session_file is None:
+                rel = str(path.relative_to(sessions_dir))
+                if not is_main_omp_session_file(sessions_dir, path):
+                    skipped.append(rel)
+                    continue
             else:
-                for ev in live_events:
-                    runtime.ingest_event(ev)
-                    ingested += 1
-        except (OSError, UnicodeError, ValueError, TypeError):
-            failed.append(rel)
+                rel = path.name
+                if path.name == "changes.jsonl":
+                    skipped.append(rel)
+                    continue
+            scanned += 1
+            try:
+                events = parse_omp_session_file(path, machine_id=host)
+                live_events = [
+                    ev
+                    for ev in events
+                    if ev.event_id not in tombstones and ev.session_id not in tombstones
+                ]
+                session_id = events[0].session_id if events else path.stem
+                if resolved_canonical is not None:
+                    if live_events:
+                        written, live_events = write_canonical_chunks(
+                            live_events, repo_root=resolved_canonical
+                        )
+                        chunks_written.extend(
+                            str(p.relative_to(resolved_canonical)) for p in written
+                        )
+                    else:
+                        chunk_key = _session_chunk_key(session_id)
+                        machine_dir = (resolved_canonical / "raw" / host).resolve()
+                        if machine_dir.is_dir():
+                            for stale in machine_dir.glob(f"*/{chunk_key}_part*.jsonl"):
+                                stale.unlink()
+
+                if isinstance(runtime, SqliteMuninRuntime):
+                    ingested += runtime.replace_session_events(session_id, host, live_events)
+                else:
+                    for ev in live_events:
+                        runtime.ingest_event(ev)
+                        ingested += 1
+            except (OSError, UnicodeError, ValueError, TypeError):
+                failed.append(rel)
 
     return IngestReport(
         sessions_scanned=scanned,

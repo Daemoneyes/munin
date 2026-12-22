@@ -144,9 +144,45 @@ uv run munin sleep \
 }
 ```
 
-### 本地验证、基准评测与质量闸门
+---
 
-完整、可复现的实测数据见 **[BENCHMARKS.md](./BENCHMARKS.md)**（116/116 契约测试、20/20 对抗投毒闸门、System-1 分类器 95% 准确率 / 0% 误覆盖，以及真实 LongMemEval-S 分层检索与端到端 QA 评测结果）。
+## 6. OMP Connector 接入与配置衔接指南
+
+Munin 通过**两层极薄的机制**与 **OMP** 衔接（底层 `munin mcp` / `munin l0-index` / `munin probe` 100% 跨工具通用，未来可直接接入 OpenCode、VS Code / Copilot、Claude Code 共享同一份本地记忆库）：
+
+1. **只读 MCP（`~/.omp/agent/mcp.json`）**：暴露 `list_topics`（L0）、`read_topic` / `recall`（L1）、`inspect_raw`（L2）。多轮迭代查案完全由宿主 Agent 自己执行，读时附带时间戳与“以现网代码为准”的核验提示。
+2. **薄 OMP Extension（`~/.omp/agent/extensions/munin-connector/index.ts`）**：严守“只塞路标、不塞正文结论”：
+   - **新会话开场**：调 `munin l0-index` 注入 ≤200 token 的当前仓库 L0 主题目录；
+   - **每轮用户输入前（`before_agent_start`）**：通过 `stdin`（绝不走 `argv`）把 `{prompt, repo_scope}` 传给 `munin probe`，先跑 `<5ms` 本地 FTS5 预筛，再经 `config.toml` 里的 `[decision]` 分类器把关（默认超时 `1.5s`，适配跨洲内网服务），**仅在判 `INJECT` 时注入 ≤120 token 路标指针**（主题/日期/`event_id`），无关问题 0 token 静默；
+   - **每轮结束 / 退出时（`agent_end`、`session_shutdown`）**：后台异步执行单文件 `munin ingest-omp --session-file <path>`（零 LLM、`flock` 串行保护），上午聊完的内容下午立刻可查。
+
+### 各配置文件如何衔接
+
+| 配置文件 | 职责 | 关键衔接约定 |
+|---|---|---|
+| `<canonical_repo>/config.toml` | 三角色模型地址（`[distiller]`、`[decision]`、`[writer]`） | `[decision]` 同时服务于夜间 `munin sleep` 和在线每轮 `munin probe` 门控 |
+| `~/.omp/agent/mcp.json` | 挂载只读 `munin mcp` | `--data-dir` 和 `--canonical-repo` 必须与 Extension 指向同一路径 |
+| `~/.omp/agent/extensions/munin-connector/index.ts` | OMP 自动发现的运行时连接器 | 从 `connectors/omp/index.ts` 复制即可；**切勿**同时写进 `~/.omp/agent/config.yml`，否则会双重注册触发两次 |
+| 可选 `launchd` / `cron`（23:00） | 夜间定时 `munin sleep` | 复用同一 `--data-dir` 与 `--canonical-repo` 完成 OKF Wiki 蒸馏与合并 |
+
+### 安装 OMP Connector
+
+```bash
+mkdir -p ~/.omp/agent/extensions/munin-connector
+cp connectors/omp/index.ts ~/.omp/agent/extensions/munin-connector/index.ts
+```
+
+可选环境变量覆盖（默认路径 `~/.local/share/munin` 与 `~/munin-memory` 开箱即用）：
+- `MUNIN_REPO_DIR`：本地 `munin` 仓库路径（若全局安装可直接设 `MUNIN_BIN`）。
+- `MUNIN_DATA_DIR`：SQLite 状态目录（默认 `~/.local/share/munin`）。
+- `MUNIN_CANONICAL_REPO`：包含 `okf/` 与 `config.toml` 的 Git 记忆仓路径（默认 `~/munin-memory`）。
+- `MUNIN_DECISION_TIMEOUT`：在线 `[decision]` 门控超时秒数（默认 `1.5`）。
+
+---
+
+### 本地验证与公开基准评测
+
+全量第三方公开基准实测数据见 **[BENCHMARKS.md](./BENCHMARKS.md)**（全量 **LongMemEval-S** 500/500、全量 **LoCoMo** 10 段对话 1,540+446 题、全量 **Continual Learning Bench** `schema_drift` 40/40 × 3 组）。
 
 ```bash
 uv run ruff check src tests
