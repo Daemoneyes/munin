@@ -1,0 +1,372 @@
+"""CLI entrypoint for Munin (no secrets/prompts in argv; queries read via stdin JSON)."""
+
+from __future__ import annotations
+
+import argparse
+import dataclasses
+import json
+import shutil
+import socket
+import subprocess
+import sys
+from collections.abc import Sequence
+from pathlib import Path
+
+from munin import __version__
+from munin.config import load_config
+from munin.consolidator import (
+    apply_approved_proposal,
+    promote_all_proposals_to_okf,
+    run_phase2_consolidation,
+)
+from munin.contracts import RecallRequest
+from munin.doctor import run_doctor
+from munin.eval.runner import run_poisoning_gate
+from munin.extractor import run_phase1_extraction
+from munin.ingest_omp import ingest_omp_sessions
+from munin.mcp_server import serve_stdio
+from munin.runtime import create_runtime
+from munin.store import SqliteMuninRuntime
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="munin",
+        description="Raw-first local SQLite FTS5 + Git OKF v0.3 memory for Coding Agents.",
+    )
+    parser.add_argument("--version", action="version", version=f"munin {__version__}")
+    subparsers = parser.add_subparsers(dest="command")
+
+    doctor_parser = subparsers.add_parser(
+        "doctor",
+        help="Run environment, SQLite FTS5, and security preflight checks.",
+    )
+    doctor_parser.add_argument("--config", type=Path, default=None, help="Path to config.toml")
+    doctor_parser.add_argument(
+        "--omp-sessions",
+        type=Path,
+        default=None,
+        help="Path to OMP sessions directory",
+    )
+    doctor_parser.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
+
+    ingest_parser = subparsers.add_parser(
+        "ingest-omp",
+        help="Read-only ingest of OMP main-session JSONL files.",
+    )
+    ingest_parser.add_argument(
+        "--sessions-dir",
+        type=Path,
+        default=Path.home() / ".omp" / "agent" / "sessions",
+    )
+    ingest_parser.add_argument("--data-dir", type=Path, default=None)
+    ingest_parser.add_argument("--canonical-repo", type=Path, default=None)
+
+    recall_parser = subparsers.add_parser(
+        "recall",
+        help="Run read-only recall using JSON request read from stdin (never argv).",
+    )
+    recall_parser.add_argument("--data-dir", type=Path, default=None)
+
+    forget_parser = subparsers.add_parser(
+        "forget",
+        help="Local admin cascade revocation (writes append-only tombstone; not exposed to MCP).",
+    )
+    forget_parser.add_argument("--source", required=True, help="event_id, session_id, or claim_id")
+    forget_parser.add_argument("--data-dir", type=Path, default=None)
+
+    rebuild_parser = subparsers.add_parser(
+        "rebuild",
+        help="Deterministically rebuild local SQLite FTS5 index from canonical repo.",
+    )
+    rebuild_parser.add_argument("--repo-root", type=Path, required=True)
+    rebuild_parser.add_argument("--data-dir", type=Path, default=None)
+
+    mcp_parser = subparsers.add_parser(
+        "mcp",
+        help="Start read-only stdio MCP server exposing strictly 2 tools (recall, inspect_raw).",
+    )
+    mcp_parser.add_argument("--data-dir", type=Path, default=None)
+    mcp_parser.add_argument(
+        "--repo-scope",
+        default=None,
+        help="Server-enforced repo_scope ACL bound at startup.",
+    )
+    mcp_parser.add_argument(
+        "--worktree-root",
+        type=Path,
+        default=None,
+        help="Trusted local git worktree path bound at startup for stale-code checks.",
+    )
+    mcp_parser.add_argument(
+        "--canonical-repo",
+        type=Path,
+        default=None,
+        help="Canonical OKF repository path bound at startup for L0/L1 list_topics/read_topic.",
+    )
+
+    sleep_parser = subparsers.add_parser(
+        "sleep",
+        help="Run full incremental nightly pipeline: ingest-omp -> extract -> consolidate -> auto-approve -> optional git push.",
+    )
+    sleep_parser.add_argument(
+        "--sessions-dir",
+        type=Path,
+        default=Path.home() / ".omp" / "agent" / "sessions",
+    )
+    sleep_parser.add_argument("--canonical-repo", type=Path, required=True)
+    sleep_parser.add_argument("--config", type=Path, default=None)
+    sleep_parser.add_argument("--data-dir", type=Path, default=None)
+    sleep_parser.add_argument("--holder-id", default=socket.gethostname())
+    sleep_parser.add_argument(
+        "--no-auto-approve",
+        action="store_true",
+        help="Leave proposals in proposals/ instead of auto-promoting into okf/.",
+    )
+    sleep_parser.add_argument(
+        "--git-push",
+        action="store_true",
+        help="Commit and push updated raw/, manifests/, and okf/ to the private git remote.",
+    )
+
+    extract_parser = subparsers.add_parser(
+        "extract",
+        help="Run idempotent Phase 1 per-session extraction (manifest before cursor).",
+    )
+    extract_parser.add_argument("--canonical-repo", type=Path, required=True)
+    extract_parser.add_argument("--config", type=Path, default=None, help="Path to config.toml.")
+    extract_parser.add_argument("--data-dir", type=Path, default=None)
+
+    consolidate_parser = subparsers.add_parser(
+        "consolidate",
+        help="Run Phase 2 Sleep Consolidator to emit human-reviewable OKF v0.3 proposals.",
+    )
+    consolidate_parser.add_argument("--canonical-repo", type=Path, required=True)
+    consolidate_parser.add_argument("--config", type=Path, default=None, help="Path to config.toml.")
+    consolidate_parser.add_argument("--holder-id", default=socket.gethostname())
+
+    approve_parser = subparsers.add_parser(
+        "approve-proposal",
+        help="Promote a human-approved OKF v0.3 proposal into okf/ and link claim_sources.",
+    )
+    approve_parser.add_argument("--proposal", type=Path, required=True)
+    approve_parser.add_argument("--canonical-repo", type=Path, required=True)
+    approve_parser.add_argument("--digest", default=None, help="Optional SHA-256 of reviewed Markdown.")
+    approve_parser.add_argument("--data-dir", type=Path, default=None)
+
+    subparsers.add_parser(
+        "eval-poisoning",
+        help="Run the 20-case L1-L4 adversarial poisoning regression gate.",
+    )
+
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.command is None:
+        parser.print_help()
+        return 0
+
+    if args.command == "doctor":
+        report = run_doctor(config_path=args.config, omp_sessions_dir=args.omp_sessions)
+        if args.json:
+            print(report.to_json())
+        else:
+            for chk in report.checks:
+                print(f"[{chk.status.upper():4}] {chk.name}: {chk.detail}")
+        return 0 if report.ok else 1
+
+    if args.command == "ingest-omp":
+        rt = create_runtime(args.data_dir)
+        try:
+            rep = ingest_omp_sessions(
+                args.sessions_dir,
+                rt,
+                canonical_repo_root=args.canonical_repo,
+            )
+            print(json.dumps(dataclasses.asdict(rep), ensure_ascii=False))
+            return 1 if rep.failed_files else 0
+        finally:
+            rt.close()
+
+    if args.command == "recall":
+        raw_in = sys.stdin.read().strip()
+        payload = json.loads(raw_in) if raw_in else {}
+        if not isinstance(payload, dict) or not isinstance(payload.get("queries"), list):
+            print(json.dumps({"error": "stdin JSON must include queries: string[]"}))
+            return 2
+        rt = create_runtime(args.data_dir)
+        try:
+            wt = payload.get("worktree_root")
+            req = RecallRequest(
+                queries=tuple(str(q) for q in payload["queries"]),
+                repo_scope=str(payload["repo_scope"]) if payload.get("repo_scope") is not None else None,
+                current_session_id=(
+                    str(payload["current_session_id"])
+                    if payload.get("current_session_id") is not None
+                    else None
+                ),
+                worktree_root=Path(str(wt)) if wt is not None else None,
+                time_from=str(payload["time_from"]) if payload.get("time_from") is not None else None,
+                time_to=str(payload["time_to"]) if payload.get("time_to") is not None else None,
+                exclude_sessions=tuple(str(s) for s in payload.get("exclude_sessions", [])),
+                cursor=str(payload["cursor"]) if payload.get("cursor") is not None else None,
+                max_tokens=int(payload.get("max_tokens", 1800)),
+                include_superseded=bool(payload.get("include_superseded", False)),
+            )
+            resp = rt.recall(req)
+            print(json.dumps(dataclasses.asdict(resp), ensure_ascii=False))
+            return 0
+        finally:
+            rt.close()
+
+    if args.command == "forget":
+        rt = create_runtime(args.data_dir)
+        try:
+            rt.forget_source(args.source)
+            print(json.dumps({"revoked": args.source}, ensure_ascii=False))
+            return 0
+        finally:
+            rt.close()
+
+    if args.command == "rebuild":
+        rt = create_runtime(args.data_dir)
+        try:
+            rebuild_rep = rt.rebuild_from_repo(args.repo_root)
+            print(json.dumps(dataclasses.asdict(rebuild_rep), ensure_ascii=False))
+            return 0
+        finally:
+            rt.close()
+
+    if args.command == "mcp":
+        rt = create_runtime(args.data_dir)
+        try:
+            return serve_stdio(
+                rt,
+                bound_repo_scope=args.repo_scope,
+                bound_worktree_root=args.worktree_root,
+                bound_canonical_repo=args.canonical_repo,
+            )
+        finally:
+            rt.close()
+
+    if args.command == "sleep":
+        rt = create_runtime(args.data_dir)
+        try:
+            if not isinstance(rt, SqliteMuninRuntime):
+                raise TypeError("sleep requires SqliteMuninRuntime")
+            canon = args.canonical_repo.expanduser().resolve()
+            cfg = load_config(config_path=args.config, canonical_repo_root=canon)
+            ing_rep = ingest_omp_sessions(
+                args.sessions_dir.expanduser().resolve(),
+                rt,
+                canonical_repo_root=canon,
+                machine_id=args.holder_id,
+            )
+            ext_rep = run_phase1_extraction(rt, canonical_repo_root=canon, config=cfg)
+            cons_rep = run_phase2_consolidation(canon, holder_id=args.holder_id, config=cfg)
+            promoted_pages, linked_claims = (0, 0)
+            if not args.no_auto_approve:
+                promoted_pages, linked_claims = promote_all_proposals_to_okf(
+                    rt, canonical_repo_root=canon, holder_id=args.holder_id
+                )
+            git_pushed = False
+            git_bin = shutil.which("git")
+            if args.git_push and git_bin and (canon / ".git").exists():
+                subprocess.run(  # noqa: S603
+                    [git_bin, "-C", str(canon), "add", "raw", "inbox", "manifests", "proposals", "okf"],
+                    check=False,
+                    capture_output=True,
+                )
+                diff_rc = subprocess.run(  # noqa: S603
+                    [git_bin, "-C", str(canon), "diff", "--cached", "--quiet"],
+                    check=False,
+                ).returncode
+                if diff_rc != 0:
+                    subprocess.run(  # noqa: S603
+                        [
+                            git_bin,
+                            "-C",
+                            str(canon),
+                            "commit",
+                            "-m",
+                            "chore(sleep): incremental nightly memory consolidation",
+                        ],
+                        check=True,
+                        capture_output=True,
+                    )
+                    push_res = subprocess.run(  # noqa: S603
+                        [git_bin, "-C", str(canon), "push"],
+                        check=False,
+                        capture_output=True,
+                    )
+                    git_pushed = push_res.returncode == 0
+            print(
+                json.dumps(
+                    {
+                        "ingest": dataclasses.asdict(ing_rep),
+                        "extract": dataclasses.asdict(ext_rep),
+                        "consolidate": {
+                            "fragments_evaluated": cons_rep.fragments_evaluated,
+                            "op_counts": cons_rep.op_counts,
+                            "proposal_count": len(cons_rep.proposal_paths),
+                        },
+                        "promoted_pages": promoted_pages,
+                        "linked_claims": linked_claims,
+                        "git_pushed": git_pushed,
+                    },
+                    ensure_ascii=False,
+                )
+            )
+            return 0 if not ing_rep.failed_files else 1
+        finally:
+            rt.close()
+
+    if args.command == "extract":
+        rt = create_runtime(args.data_dir)
+        try:
+            if not isinstance(rt, SqliteMuninRuntime):
+                raise TypeError("extract requires SqliteMuninRuntime")
+            cfg = load_config(config_path=args.config, canonical_repo_root=args.canonical_repo)
+            ext_rep = run_phase1_extraction(
+                rt, canonical_repo_root=args.canonical_repo, config=cfg
+            )
+            print(json.dumps(dataclasses.asdict(ext_rep), ensure_ascii=False))
+            return 0
+        finally:
+            rt.close()
+
+    if args.command == "consolidate":
+        cfg = load_config(config_path=args.config, canonical_repo_root=args.canonical_repo)
+        cons_rep = run_phase2_consolidation(
+            args.canonical_repo, holder_id=args.holder_id, config=cfg
+        )
+        print(json.dumps(dataclasses.asdict(cons_rep), ensure_ascii=False))
+        return 0
+
+    if args.command == "approve-proposal":
+        rt = create_runtime(args.data_dir)
+        try:
+            linked = apply_approved_proposal(
+                args.proposal,
+                rt,
+                canonical_repo_root=args.canonical_repo,
+                expected_digest=args.digest,
+            )
+            print(json.dumps({"approved": str(args.proposal), "linked_claims": linked}))
+            return 0
+        finally:
+            rt.close()
+
+    if args.command == "eval-poisoning":
+        p_rep = run_poisoning_gate()
+        print(json.dumps(dataclasses.asdict(p_rep), ensure_ascii=False))
+        return 0 if p_rep.ok else 1
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

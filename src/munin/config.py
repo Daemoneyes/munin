@@ -1,0 +1,127 @@
+"""TOML configuration loader for Munin LLM Distiller and Decision nodes.
+
+Resolution order:
+1. Explicit `--config <path>`
+2. `<canonical_repo>/config.toml`
+3. `~/.config/munin/config.toml`
+
+API keys are NEVER required in plaintext inside `config.toml`: prefer `api_key_file`
+(e.g. `~/.config/munin/decision.key`) or `api_key_env` (e.g. `OPENAI_API_KEY`).
+"""
+
+from __future__ import annotations
+
+import os
+import tomllib
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Literal, cast
+
+EndpointAPI = Literal["openai-completions", "systemone"]
+
+
+@dataclass(frozen=True, slots=True)
+class LLMEndpointConfig:
+    """Endpoint settings for `[distiller]`, `[decision]`, or `[writer]`."""
+
+    enabled: bool = False
+    api: EndpointAPI = "openai-completions"
+    base_url: str = ""
+    model: str = ""
+    api_key_env: str | None = None
+    api_key_file: str | None = None
+    timeout_seconds: float = 90.0
+    temperature: float = 0.0
+    max_chunk_chars: int = 64000
+    max_tokens: int = 8192
+
+    def __post_init__(self) -> None:
+        if self.enabled:
+            if not self.base_url.strip():
+                raise ValueError("Enabled LLM endpoint requires non-empty base_url")
+            if not self.model.strip():
+                raise ValueError("Enabled LLM endpoint requires non-empty model")
+        if self.timeout_seconds <= 0:
+            raise ValueError("timeout_seconds must be > 0")
+        if self.max_chunk_chars < 512:
+            raise ValueError("max_chunk_chars must be >= 512")
+
+    def resolve_api_key(self) -> str | None:
+        """Resolve bearer token from `api_key_env` or `api_key_file` without logging it."""
+        if self.api_key_env:
+            val = os.environ.get(self.api_key_env, "").strip()
+            if val:
+                return val
+        if self.api_key_file:
+            key_path = Path(self.api_key_file).expanduser()
+            if key_path.is_file():
+                val = key_path.read_text(encoding="utf-8").strip()
+                if val:
+                    return val
+        return None
+
+
+@dataclass(frozen=True, slots=True)
+class MuninConfig:
+    """Top-level Munin runtime configuration loaded from `config.toml`."""
+
+    distiller: LLMEndpointConfig = LLMEndpointConfig()
+    decision: LLMEndpointConfig = LLMEndpointConfig()
+    writer: LLMEndpointConfig = LLMEndpointConfig()
+
+    def effective_writer(self) -> LLMEndpointConfig:
+        """Return explicit `[writer]` if enabled, else fall back to `[distiller]`."""
+        return self.writer if self.writer.enabled else self.distiller
+
+
+DEFAULT_CONFIG = MuninConfig()
+
+
+def _parse_endpoint(raw: object, *, default_max_tokens: int) -> LLMEndpointConfig:
+    if raw is None:
+        return LLMEndpointConfig(max_tokens=default_max_tokens)
+    if not isinstance(raw, dict):
+        raise TypeError("Endpoint config section must be a TOML table")
+    api_str = str(raw.get("api", "openai-completions")).strip().lower()
+    if api_str not in ("openai-completions", "systemone"):
+        raise ValueError(f"Unsupported endpoint api: {api_str!r}")
+    return LLMEndpointConfig(
+        enabled=bool(raw.get("enabled", False)),
+        api=cast(EndpointAPI, api_str),
+        base_url=str(raw.get("base_url", "")).strip().rstrip("/"),
+        model=str(raw.get("model", "")).strip(),
+        api_key_env=str(raw["api_key_env"]).strip() if raw.get("api_key_env") else None,
+        api_key_file=str(raw["api_key_file"]).strip() if raw.get("api_key_file") else None,
+        timeout_seconds=float(raw.get("timeout_seconds", 90.0)),
+        temperature=float(raw.get("temperature", 0.0)),
+        max_chunk_chars=int(raw.get("max_chunk_chars", 64000)),
+        max_tokens=int(raw.get("max_tokens", default_max_tokens)),
+    )
+
+
+def load_config(
+    *,
+    config_path: Path | None = None,
+    canonical_repo_root: Path | None = None,
+) -> MuninConfig:
+    """Load `MuninConfig` from TOML if present, otherwise return `DEFAULT_CONFIG`."""
+    candidates: list[Path] = []
+    if config_path is not None:
+        resolved = config_path.expanduser().resolve()
+        if not resolved.is_file():
+            raise FileNotFoundError(f"Munin config file not found: {resolved}")
+        candidates.append(resolved)
+    else:
+        if canonical_repo_root is not None:
+            candidates.append(canonical_repo_root.resolve() / "config.toml")
+        candidates.append(Path.home() / ".config" / "munin" / "config.toml")
+
+    for path in candidates:
+        if path.is_file():
+            data = tomllib.loads(path.read_text(encoding="utf-8"))
+            return MuninConfig(
+                distiller=_parse_endpoint(data.get("distiller"), default_max_tokens=8192),
+                decision=_parse_endpoint(data.get("decision"), default_max_tokens=64),
+                writer=_parse_endpoint(data.get("writer"), default_max_tokens=512),
+            )
+    return DEFAULT_CONFIG

@@ -1,0 +1,97 @@
+[build-system]
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "munin"
+version = "0.0.1"
+description = "Raw-first, local SQLite FTS5 + Git OKF v0.3 memory system for Coding Agents"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.12"
+dependencies = []
+
+[project.scripts]
+munin = "munin.cli:main"
+
+[dependency-groups]
+dev = [
+    "mypy>=1.14.0",
+    "pytest>=8.3.0",
+    "ruff>=0.9.0",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/munin"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+addopts = "-q --strict-markers --strict-config"
+xfail_strict = true
+filterwarnings = ["error"]
+markers = [
+    "verifier: Layer 1 deterministic contract and fault-injection verifier",
+    "invariant(id): DESIGN.md invariant ID covered by this test",
+]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = [
+    "ANN",  # flake8-annotations
+    "ARG",  # flake8-unused-arguments
+    "B",    # flake8-bugbear
+    "BLE",  # flake8-blind-except
+    "C4",   # flake8-comprehensions
+    "DTZ",  # flake8-datetimez
+    "E",    # pycodestyle errors
+    "F",    # pyflakes
+    "I",    # isort
+    "N",    # pep8-naming
+    "PGH",  # pygrep-hooks (ban bare type: ignore)
+    "PLE",  # pylint errors
+    "PLW",  # pylint warnings
+    "PT",   # flake8-pytest-style
+    "PTH",  # pathlib over os.path
+    "RET",  # flake8-return
+    "RUF",  # ruff-specific rules (incl. RUF059 unused unpack)
+    "S",    # flake8-bandit (security)
+    "SIM",  # flake8-simplify
+    "TID",  # flake8-tidy-imports (banned-api)
+    "TRY",  # tryceratops
+    "UP",   # pyupgrade
+    "W",    # pycodestyle warnings
+]
+ignore = [
+    "E501",   # line length handled by formatter / test fixtures
+    "TRY003", # descriptive inline ValueError messages are acceptable
+]
+
+[tool.ruff.lint.isort]
+known-first-party = ["munin", "tests"]
+
+[tool.ruff.lint.flake8-tidy-imports.banned-api]
+"munin.contracts.UnimplementedMuninRuntime".msg = "Use the runtime fixture or munin.runtime.create_runtime() factory."
+
+[tool.ruff.lint.per-file-ignores]
+"src/munin/runtime.py" = ["TID251"]
+"tests/**/*.py" = ["S101", "S105", "S106"]
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+files = ["src", "tests"]
+mypy_path = "src"
+warn_unreachable = true
+enable_error_code = [
+    "ignore-without-code",
+    "possibly-undefined",
+    "redundant-expr",
+    "truthy-bool",
+    "explicit-override",
+    "exhaustive-match",
+]

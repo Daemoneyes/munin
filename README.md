@@ -1,0 +1,156 @@
+# Munin
+
+[English](./README.md) | [简体中文](./README.zh-CN.md)
+
+> **Munin** (*Norse: Muninn, Odin's raven of Memory — gathers across coding sessions by day, consolidates by night.*)
+>
+> A **raw-first, local SQLite FTS5 + Git-backed Obsidian OKF v0.3 memory system** for AI Coding Agents. Zero vector databases, zero always-on daemons, zero cloud lock-in.
+
+---
+
+## 1. Origin & Design Philosophy
+
+Most modern agentic coding harnesses (OMP, Claude Code, Codex, OpenCode, Cursor, etc.) already persist structured **JSONL session transcripts** locally. Yet many existing agent memory frameworks try to bolt on heavy infrastructure—Postgres + `pgvector`, graph databases, opaque cloud stores, and always-on embedding workers—while still struggling with memory poisoning, silent overwrites, and unreadable black-box state.
+
+Munin starts from **five contrasting engineering principles**:
+
+1. **Raw-First, Rebuildable Local Index**: Immutable, pre-redacted JSONL session logs and plain-text Markdown in a Git repository are the **only** source of truth. The local SQLite3 FTS5 database is a derived cache that can be deleted and deterministically rebuilt from Git at any time.
+2. **Bitter Lesson / Agentic Lexical Search over Heavy Vector DBs**: Recent work (*ReFind*, `arXiv:2608.12888`) shows that iterative multi-query lexical search by a coding agent matches or beats heavy vector pipelines without embedding drift or semantic contamination (`Contamination@5`). Munin uses native **SQLite FTS5 + BM25** with query-term coverage reranking and keyword-centered snippet windows.
+3. **Immutable Authority Lattice (`origin` + `trust`)**: Coding agents routinely read untrusted external content (GitHub issues, PR comments, web pages, third-party READMEs) alongside direct user decisions and their own recalled output. Munin assigns immutable `origin` and `trust` (`high > medium > low > none`) at ingest time:
+   - `none` (`munin_echo`): dropped everywhere to prevent *Memory Echo* feedback loops (`arXiv:2610.17763`).
+   - `low` (`external_untrusted`): quarantined from active OKF memory—can never trigger `SUPERSEDE` or `PROCEDURE`.
+   - `medium` (`assistant`, `tool_local`): can never override `user_direct` (`high`) decisions; `tool_local` stays in Layer 1 raw evidence by default so raw terminal noise (`ls`, `ps`, stack traces) never pollutes long-term memory.
+4. **Topic-First, xMemory-Style Adaptive Obsidian Wiki (OKF v0.3)**: Session `cwd` is often misleading (developers discuss multiple tools/projects inside one terminal). Munin clusters memory by coarse canonical **topics** maintained automatically in `manifests/topics.json` (`repo` becomes an optional `repo_tags` filter). Small topics live as clean single files (`okf/tern.md`); once a topic grows to `>= 30` active claims, sleep consolidation automatically triggers a two-level `SPLIT` (`okf/<topic>/index.md` + `okf/<topic>/<subtopic>.md`) with Obsidian `[[wikilinks]]`, `tags:`, and a root `okf/index.md` Map of Content.
+5. **AI-Top / Human-Bottom Split + Progressive MCP (`L0 → L1 → L2`)**: Every OKF v0.3 Markdown file puts machine provenance (`claims:` with `claim_id`, `source_event_id`, verbatim `evidence_quote`, `precondition`, `superseded_by`) in YAML frontmatter for AI indexing and raw-log tracing, and clean human-authored prose/runbooks below for Obsidian browsing. The stdio MCP server exposes **strictly read-only** progressive tools: `list_topics` (L0) → `read_topic` / `recall` (L1) → `inspect_raw` (L2).
+
+---
+
+## 2. Architecture
+
+```mermaid
+flowchart TB
+  subgraph SLEEP["Nightly Incremental Sleep (`munin sleep`, e.g. 23:00 via launchd/cron)"]
+    direction TB
+    S0["Session JSONL Logs"] -->|"Ingest Adapter + pre_redact + origin/trust"| S1["Layer 1: raw/ (Git) + SQLite FTS5"]
+    S1 -->|"Phase 1 [distiller]: 4-worker parallel English distillation\n+ relative→ISO date + 100% verbatim quote gate"| S2["inbox/*.jsonl (incremental cursor)"]
+    S2 -->|"Phase 2 [decision]: System-1 probability classifier\nTopic alias MERGE_TOPIC + 6-op (SKIP|MERGE|SUPERSEDE|APPEND)"| S3["manifests/topics.json + 6-op ledger"]
+    S3 -->|"Phase 2 [writer]: MERGE synthesis + Obsidian Wiki body\n(skipped for untouched topics via claims_fingerprint)"| S4["okf/ (Obsidian OKF v0.3) + layer='okf' FTS5 + claim_sources"]
+  end
+
+  subgraph MCP["Agent Runtime · Strictly Read-Only Progressive MCP"]
+    direction TB
+    Q["Coding Agent"] -->|"L0: list_topics()"| L0["okf/index.md (Root MOC)"]
+    Q -->|"L1: recall(queries, time_from/to)"| R1["SQLite FTS5 (okf ∪ raw_turn)\nBM25 + coverage + centered snippet\n+ supersede collapse + git stale warning"]
+    L0 -->|"L1: read_topic(topic)"| L1["okf/<topic>.md (YAML index + Human Wiki)"]
+    L1 -->|"L2: inspect_raw(event_id)"| L2["Exact raw turn + surrounding context"]
+    R1 -->|"L2: inspect_raw(event_id)"| L2
+  end
+
+  S4 -.-> L0
+  S4 -.-> R1
+  S1 -.-> L2
+```
+
+---
+
+## 3. Literature & Research References
+
+Munin's architecture and verifier gates are directly informed by the following research:
+
+| Topic | Paper / Reference | Concrete Design Takeaway in Munin |
+|---|---|---|
+| **Iterative Agent Search** | *ReFind* (`arXiv:2608.12888`, Table 4) | Multi-query iterative lexical search with session deduplication beats single-shot retrieval; `recall` supports multi-query, time bounds, seen-session exclusion, and pagination. |
+| **Memory Echo Loops** | *Memory Echo* (`arXiv:2610.17763`) | Recalled memory echoed back into transcripts causes self-reinforcing hallucination loops; `munin_echo` (`trust="none"`) is dropped at ingest, FTS5, extraction, and consolidation. |
+| **Consolidation Risk & Gaming** | `arXiv:2605.12978`; `arXiv:2609.33013` | Naive append-only/LLM consolidation can degrade accuracy vs. raw trajectories, and "never promote" games governance metrics; Munin tracks `ignore_rate_alert` (>85%) and verifies sleep consolidation against paired non-inferiority gates. |
+| **Coding-Task Negative Transfer** | *VibeMemBench* (`arXiv:2609.23570`); *REM* (`arXiv:2610.27377`) | Unbounded memory injection hurts strong coding models via form degradation; Munin enforces strict `max_tokens` caps, keyword-centered snippet windows, and Git `touched_files` stale-code warnings. |
+| **Domain & Model Sensitivity** | *MemoryTax* (`arXiv:2610.29823`); *MemDelta* (`arXiv:2606.29914`) | Literature scores do not guarantee local transfer; Munin ships verifier-first contract suites (`tests/verifiers/`) and Tango/Bootstrap paired statistical gates (`src/munin/eval/stats.py`). |
+| **Long-Term Memory Benchmarks** | *LongMemEval* (ICLR 2025, `xiaowu0162/LongMemEval`); *Hindsight* (ACL 2026, `2026.acl-demo.27`) | Stratified 5-category benchmark harness (`information_extraction`, `multi_session`, `temporal_reasoning`, `knowledge_update`, `abstention`) + relative-to-absolute ISO date normalization in Phase 1 distillation. |
+| **Prompt Injection & Poisoning** | Agent Memory Poisoning (*MINJA*) & Data/Control Separation (*CaMeL*) | 4-tier trust lattice, deterministic `pre_redact` + `verify_fragment_quote`, cascade `tombstones.jsonl` revocation, and a 20-case L1–L4 adversarial poisoning regression gate (`munin eval-poisoning`). |
+
+---
+
+## 4. Configuration Philosophy
+
+Munin separates **immutable safety invariants** (enforced in core Python, never relaxable) from **swappable model & policy configuration**:
+
+### 4.1 Three-Role Model Split (`config.toml`)
+Copy `config.toml.example` to `<canonical_repo>/config.toml` or `~/.config/munin/config.toml`. Never store plaintext API keys—reference `api_key_file` or `api_key_env`.
+
+1. **`[distiller]` (Phase 1 Extraction)**: Fast, strong instruction-following model (e.g., `claude-haiku-5.5`, `gpt-4.1`, or local vLLM open-weights via OpenAI-compatible `/v1/chat/completions`). Reads redacted `user_direct` + `assistant` transcripts in parallel chunks (`max_chunk_chars = 64000`), outputs concise **English** atomic claims + **byte-for-byte original-language** `evidence_quote`.
+2. **`[decision]` (Phase 2 Classifier — "Smart If/Else")**: Dedicated lightweight classifier (`api = "systemone"` zero-text-generation typed probability endpoint OR any fast OpenAI-compatible `/v1/chat/completions` model). Outputs **only** discrete labels (`SKIP | MERGE | SUPERSEDE | APPEND` and `MERGE_TOPIC | KEEP_SEPARATE`)—never writes prose.
+3. **`[writer]` (Phase 2 Synthesis)**: Invoked **only** when `[decision]` returns `MERGE` and to render the human-readable Obsidian Wiki body of changed topics (untouched topics are skipped via `claims_fingerprint`). Falls back to `[distiller]` if omitted.
+
+### 4.2 Harness-Agnostic Extraction Policy (`munin.policy.json`)
+Place an optional `munin.policy.json` in your canonical memory repo to customize signal-to-noise without touching code:
+```json
+{
+  "extractable_origins": ["user_direct", "assistant"],
+  "drop_pure_questions": true,
+  "noise_patterns": [],
+  "topic_decisions": [
+    {
+      "name": "ignore_ephemeral_debug",
+      "pattern": "temporary-debug-marker",
+      "action": "IGNORE"
+    }
+  ]
+}
+```
+
+### 4.3 Self-Maintained Topic Registry (`manifests/topics.json`)
+Munin automatically maintains canonical coarse topic slugs and sleep-time aliases in `manifests/topics.json`. Because it is plain JSON in Git, you can rename or alias any topic by hand at any time.
+
+---
+
+## 5. Quickstart
+
+```bash
+# 1. Install (Python >= 3.12, uv)
+uv sync --all-groups
+
+# 2. Initialize a private Git repo for your personal memory
+mkdir -p ~/munin-memory && git -C ~/munin-memory init
+cp config.toml.example ~/munin-memory/config.toml
+# Edit ~/munin-memory/config.toml with your local/proxy endpoints
+
+# 3. Run one-shot incremental sleep (ingest -> distill -> consolidate -> promote okf/)
+uv run munin sleep \
+  --sessions-dir ~/.omp/agent/sessions \
+  --canonical-repo ~/munin-memory \
+  --data-dir ~/.local/share/munin
+
+# 4. Open ~/munin-memory/okf in Obsidian to browse your knowledge graph!
+
+# 5. Mount read-only MCP server in your coding agent (e.g. ~/.omp/agent/mcp.json)
+```
+
+```json
+{
+  "mcpServers": {
+    "munin": {
+      "command": "uv",
+      "args": [
+        "--directory", "/path/to/munin",
+        "run", "munin", "mcp",
+        "--data-dir", "~/.local/share/munin",
+        "--canonical-repo", "~/munin-memory"
+      ]
+    }
+  }
+}
+```
+
+### Verification & Quality Gates
+
+```bash
+uv run ruff check src tests
+uv run mypy
+uv run pytest -v
+uv run munin eval-poisoning
+```
+
+---
+
+## License
+
+[MIT](./LICENSE)

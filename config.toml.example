@@ -1,0 +1,33 @@
+# Munin LLM Distiller & Decision Node Configuration (copy to <canonical_repo>/config.toml
+# or ~/.config/munin/config.toml, or pass via `--config <path>`).
+# Never commit plaintext API keys; reference `api_key_file` or `api_key_env`.
+
+[distiller]
+enabled = true
+base_url = "http://127.0.0.1:4001/v1"
+# Tested options: "github-copilot/claude-haiku-5.5" (high recall, ~7s),
+# "github-copilot/gpt-6-luna" (100% quote fidelity, ~8s), or "github-copilot/gemini-helium".
+model = "github-copilot/claude-haiku-5.5"
+timeout_seconds = 90.0
+temperature = 0.0
+max_chunk_chars = 64000
+max_tokens = 8192
+
+[decision]
+# Native System-1 typed classifier (zero text generation, returns calibrated probabilities).
+enabled = true
+api = "systemone"
+base_url = "http://localhost:8000"
+model = "decision-31b"
+api_key_file = "~/.config/munin/decision.key"
+timeout_seconds = 30.0
+
+[writer]
+# Synthesizes merged summaries on MERGE and human-first Obsidian Wiki bodies for OKF v0.3 pages.
+# If disabled, falls back to [distiller].
+enabled = true
+base_url = "http://127.0.0.1:4001/v1"
+model = "github-copilot/claude-haiku-5.5"
+timeout_seconds = 60.0
+temperature = 0.0
+max_tokens = 2048

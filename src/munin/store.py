@@ -1,0 +1,1283 @@
+"""SQLite3 + FTS5 local runtime implementing MuninRuntimeProtocol (MVP-1)."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import sqlite3
+import weakref
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any, Self, cast
+
+from munin.contracts import (
+    TRUST_RANK,
+    ClaimSourceLink,
+    ClaimStatus,
+    InspectAvailability,
+    InspectResponse,
+    Origin,
+    RawEvent,
+    RebuildReport,
+    RecallHit,
+    RecallRequest,
+    RecallResponse,
+    Trust,
+)
+from munin.fts import (
+    _EN_STOPWORDS,
+    build_relaxed_fts_queries,
+    normalize_search_text,
+    sanitize_fts_query,
+)
+from munin.git_stale import check_stale_code
+from munin.security import UNTRUSTED_DATA_BANNER, pre_redact, sanitize_utf8, validate_event_id
+
+_SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS runtime_meta (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS raw_events (
+    event_id      TEXT PRIMARY KEY,
+    session_id    TEXT NOT NULL,
+    user_turn_id  TEXT NOT NULL,
+    seq_no        INTEGER NOT NULL,
+    machine_id    TEXT NOT NULL,
+    repo_scope    TEXT NOT NULL,
+    git_head_sha  TEXT,
+    branch        TEXT,
+    touched_files TEXT NOT NULL DEFAULT '[]',
+    origin        TEXT NOT NULL,
+    trust         TEXT NOT NULL,
+    event_ts      TEXT NOT NULL,
+    observed_at   TEXT NOT NULL,
+    role          TEXT NOT NULL,
+    text          TEXT NOT NULL,
+    raw_ref       TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_raw_events_session_seq ON raw_events(session_id, seq_no);
+CREATE INDEX IF NOT EXISTS idx_raw_events_repo_ts ON raw_events(repo_scope, event_ts DESC);
+
+CREATE TABLE IF NOT EXISTS claim_sources (
+    claim_id      TEXT NOT NULL,
+    event_id      TEXT NOT NULL,
+    relation      TEXT NOT NULL,
+    claim_status  TEXT NOT NULL DEFAULT 'active',
+    superseded_by TEXT,
+    reason        TEXT,
+    PRIMARY KEY (claim_id, event_id, relation)
+);
+CREATE INDEX IF NOT EXISTS idx_claim_sources_event ON claim_sources(event_id);
+
+CREATE TABLE IF NOT EXISTS check_events (
+    check_id      TEXT PRIMARY KEY,
+    event_id      TEXT NOT NULL,
+    command       TEXT NOT NULL,
+    scope         TEXT NOT NULL,
+    commit_sha    TEXT,
+    env           TEXT,
+    exit_code     INTEGER NOT NULL,
+    checked_at    TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS memory_docs (
+    doc_id        TEXT PRIMARY KEY,
+    layer         TEXT NOT NULL,
+    origin        TEXT NOT NULL,
+    trust         TEXT NOT NULL,
+    repo_scope    TEXT NOT NULL,
+    session_id    TEXT,
+    event_id      TEXT,
+    event_ts      TEXT NOT NULL,
+    status        TEXT NOT NULL DEFAULT 'active',
+    title         TEXT NOT NULL DEFAULT '',
+    tags          TEXT NOT NULL DEFAULT '',
+    body          TEXT NOT NULL,
+    search_text   TEXT NOT NULL
+);
+CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts USING fts5(
+    title, tags, search_text,
+    content='memory_docs', content_rowid='rowid',
+    tokenize='unicode61'
+);
+CREATE TRIGGER IF NOT EXISTS memory_docs_ai AFTER INSERT ON memory_docs BEGIN
+    INSERT INTO memory_fts(rowid, title, tags, search_text)
+    VALUES (new.rowid, new.title, new.tags, new.search_text);
+END;
+CREATE TRIGGER IF NOT EXISTS memory_docs_ad AFTER DELETE ON memory_docs BEGIN
+    INSERT INTO memory_fts(memory_fts, rowid, title, tags, search_text)
+    VALUES ('delete', old.rowid, old.title, old.tags, old.search_text);
+END;
+CREATE TRIGGER IF NOT EXISTS memory_docs_au AFTER UPDATE ON memory_docs BEGIN
+    INSERT INTO memory_fts(memory_fts, rowid, title, tags, search_text)
+    VALUES ('delete', old.rowid, old.title, old.tags, old.search_text);
+    INSERT INTO memory_fts(rowid, title, tags, search_text)
+    VALUES (new.rowid, new.title, new.tags, new.search_text);
+END;
+
+CREATE TABLE IF NOT EXISTS skill_docs (
+    skill_id       TEXT PRIMARY KEY,
+    name           TEXT NOT NULL,
+    path           TEXT NOT NULL,
+    repo_scopes    TEXT NOT NULL DEFAULT '["*"]',
+    os_scopes      TEXT NOT NULL DEFAULT '["*"]',
+    required_tools TEXT NOT NULL DEFAULT '[]',
+    description    TEXT NOT NULL,
+    search_text    TEXT NOT NULL
+);
+CREATE VIRTUAL TABLE IF NOT EXISTS skill_fts USING fts5(
+    name, description, search_text,
+    content='skill_docs', content_rowid='rowid',
+    tokenize='unicode61'
+);
+CREATE TRIGGER IF NOT EXISTS skill_docs_ai AFTER INSERT ON skill_docs BEGIN
+    INSERT INTO skill_fts(rowid, name, description, search_text)
+    VALUES (new.rowid, new.name, new.description, new.search_text);
+END;
+CREATE TRIGGER IF NOT EXISTS skill_docs_ad AFTER DELETE ON skill_docs BEGIN
+    INSERT INTO skill_fts(skill_fts, rowid, name, description, search_text)
+    VALUES ('delete', old.rowid, old.name, old.description, old.search_text);
+END;
+CREATE TRIGGER IF NOT EXISTS skill_docs_au AFTER UPDATE ON skill_docs BEGIN
+    INSERT INTO skill_fts(skill_fts, rowid, name, description, search_text)
+    VALUES ('delete', old.rowid, old.name, old.description, old.search_text);
+    INSERT INTO skill_fts(rowid, name, description, search_text)
+    VALUES (new.rowid, new.name, new.description, new.search_text);
+END;
+
+CREATE TABLE IF NOT EXISTS telemetry_events (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts            TEXT NOT NULL,
+    event_type    TEXT NOT NULL,
+    repo_scope    TEXT,
+    session_id    TEXT,
+    payload_json  TEXT NOT NULL
+);
+"""
+
+_RRF_K = 60.0
+_LEXICAL_BUCKET_LIMIT = 30
+_RECENCY_BUCKET_LIMIT = 10
+_CJK_CHAR_RE = re.compile(r"[\u3000-\u9fff\uf900-\ufaff]")
+
+
+def _approx_tokens(text: str) -> int:
+    """Estimate tokens accounting for CJK (~1 token/char) and ASCII/Latin (~4 chars/token)."""
+    if not text:
+        return 0
+    cjk_count = len(_CJK_CHAR_RE.findall(text))
+    non_cjk = len(text) - cjk_count
+    return max(1, cjk_count + (non_cjk + 3) // 4)
+
+
+def _extract_centered_snippet(
+    text: str,
+    query_tokens: set[str],
+    *,
+    max_chars: int = 1000,
+) -> str:
+    """Extract a keyword-centered window when a raw turn exceeds `max_chars`."""
+    if len(text) <= max_chars:
+        return text
+    if not query_tokens:
+        return text[:max_chars] + "…"
+
+    lower = text.lower()
+    best_pos = -1
+    best_hits = 0
+    # Find candidate positions of matched query tokens and pick the densest window center.
+    positions: list[int] = []
+    for tok in query_tokens:
+        if len(tok) < 2:
+            continue
+        idx = lower.find(tok)
+        if idx != -1:
+            positions.append(idx)
+    if not positions:
+        return text[:max_chars] + "…"
+
+    half = max_chars // 2
+    for pos in positions:
+        win_start = max(0, pos - half)
+        win_end = min(len(text), win_start + max_chars)
+        window_low = lower[win_start:win_end]
+        hits = sum(1 for tok in query_tokens if len(tok) >= 2 and tok in window_low)
+        if hits > best_hits:
+            best_hits = hits
+            best_pos = pos
+
+    center = best_pos if best_pos != -1 else positions[0]
+    start = max(0, center - half)
+    end = min(len(text), start + max_chars)
+    if end - start < max_chars:
+        start = max(0, end - max_chars)
+    prefix = "…" if start > 0 else ""
+    suffix = "…" if end < len(text) else ""
+    return f"{prefix}{text[start:end]}{suffix}"
+
+
+def _truncate_to_tokens(text: str, max_tokens: int) -> tuple[str, bool]:
+    if max_tokens <= 0:
+        return "", bool(text)
+    if _approx_tokens(text) <= max_tokens:
+        return text, False
+    # Binary search on character prefix so CJK and ASCII both respect max_tokens accurately.
+    lo, hi = 0, len(text)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if _approx_tokens(text[:mid]) <= max_tokens:
+            lo = mid
+        else:
+            hi = mid - 1
+    return text[:lo], True
+
+
+def _normalize_utc_ts(ts: str, *, strict: bool = False) -> str:
+    """Normalize an RFC 3339 / ISO-8601 timestamp to fixed-precision UTC YYYY-MM-DDTHH:MM:SS.ffffffZ."""
+    raw = ts.strip()
+    if not raw:
+        if strict:
+            raise ValueError("empty timestamp")
+        return ts
+    try:
+        iso = raw[:-1] + "+00:00" if raw.endswith(("Z", "z")) else raw
+        dt = datetime.fromisoformat(iso)
+        dt = dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt.astimezone(UTC)
+        return dt.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    except ValueError:
+        if strict:
+            raise ValueError(f"invalid RFC 3339 timestamp: {ts!r}") from None
+        return ts
+
+
+def _parse_jsonl_chunk(chunk_path: Path) -> list[RawEvent]:
+    """Read a JSONL chunk strictly on LF/CRLF boundaries (never splitting on U+2028/U+2029)."""
+    parsed: list[RawEvent] = []
+    with chunk_path.open("r", encoding="utf-8", newline="") as fh:
+        for raw_line in fh:
+            stripped = raw_line.rstrip("\r\n").strip()
+            if not stripped:
+                continue
+            obj = json.loads(stripped)
+            if not isinstance(obj, dict):
+                raise TypeError("JSONL line must be a JSON object")
+            parsed.append(_parse_event_dict(obj))
+    return parsed
+
+
+def _parse_event_dict(raw: dict[str, Any]) -> RawEvent:
+    touched_raw = raw.get("touched_files", ())
+    if isinstance(touched_raw, list | tuple):
+        touched = tuple(str(x) for x in touched_raw)
+    else:
+        raise TypeError("touched_files must be a list or tuple")
+
+    return RawEvent(
+        event_id=str(raw["event_id"]),
+        session_id=str(raw["session_id"]),
+        user_turn_id=str(raw["user_turn_id"]),
+        seq_no=int(raw["seq_no"]),
+        machine_id=str(raw["machine_id"]),
+        repo_scope=str(raw["repo_scope"]),
+        origin=cast(Origin, raw["origin"]),
+        trust=cast(Trust, raw["trust"]),
+        event_ts=str(raw["event_ts"]),
+        observed_at=str(raw["observed_at"]),
+        role=str(raw["role"]),
+        text=sanitize_utf8(str(raw["text"])),
+        raw_ref=str(raw["raw_ref"]),
+        git_head_sha=str(raw["git_head_sha"]) if raw.get("git_head_sha") is not None else None,
+        branch=str(raw["branch"]) if raw.get("branch") is not None else None,
+        touched_files=touched,
+    )
+
+
+def _append_jsonl_durable(path: Path, line: str) -> None:
+    """Append one JSONL record with trailing-newline repair and fsync durability."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    needs_leading_nl = False
+    if path.is_file() and path.stat().st_size > 0:
+        with path.open("rb") as rfh:
+            rfh.seek(-1, os.SEEK_END)
+            needs_leading_nl = rfh.read(1) != b"\n"
+    with path.open("a", encoding="utf-8", newline="\n") as fh:
+        if needs_leading_nl:
+            fh.write("\n")
+        fh.write(line + "\n")
+        fh.flush()
+        os.fsync(fh.fileno())
+
+
+def _hit_token_cost(hit: RecallHit) -> int:
+    serialized = (
+        f"{hit.event_id} {hit.session_id} {hit.user_turn_id} {hit.event_ts} "
+        f"{hit.status} {hit.origin} {hit.trust} {hit.raw_ref} "
+        f"{hit.superseded_by or ''} {hit.supersede_reason or ''} "
+        f"{hit.stale_code_warning or ''} {hit.snippet}"
+    )
+    return _approx_tokens(serialized)
+
+
+class SqliteMuninRuntime:
+    """Local SQLite3 FTS5 implementation of MuninRuntimeProtocol."""
+
+    def __init__(self, data_dir: Path | None = None) -> None:
+        self._data_dir = (data_dir or (Path.home() / ".munin")).resolve()
+        self._data_dir.mkdir(parents=True, exist_ok=True)
+        self._data_dir.chmod(0o700)
+        self._db_path = self._data_dir / "munin.db"
+        self._conn = sqlite3.connect(str(self._db_path))
+        self._finalizer = weakref.finalize(self, self._conn.close)
+        if self._db_path.exists():
+            self._db_path.chmod(0o600)
+        self._conn.row_factory = sqlite3.Row
+        self._conn.execute("PRAGMA journal_mode=WAL;")
+        self._conn.execute("PRAGMA foreign_keys=ON;")
+        self._conn.executescript(_SCHEMA_SQL)
+        self._conn.commit()
+
+    def close(self) -> None:
+        if self._finalizer.alive:
+            self._finalizer()
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.close()
+
+    @property
+    def data_dir(self) -> Path:
+        return self._data_dir
+
+    def sanitize_fts_query(self, raw_query: str) -> str:
+        return sanitize_fts_query(raw_query)
+
+    def normalize_search_text(self, text: str) -> str:
+        return normalize_search_text(text)
+
+    def pre_redact(self, text: str) -> str:
+        return pre_redact(text)
+
+    def bind_canonical_repo(self, repo_root: Path) -> None:
+        """Bind a canonical repo root so tombstones and claim links persist there."""
+        self._set_canonical_repo_root(repo_root)
+        self._conn.commit()
+
+    def _get_canonical_repo_root(self) -> Path | None:
+        row = self._conn.execute(
+            "SELECT value FROM runtime_meta WHERE key = 'canonical_repo_root';"
+        ).fetchone()
+        if row is None:
+            return None
+        return Path(str(row["value"]))
+
+    def _set_canonical_repo_root(self, repo_root: Path) -> None:
+        self._conn.execute(
+            "INSERT INTO runtime_meta(key, value) VALUES ('canonical_repo_root', ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value;",
+            (str(repo_root.resolve()),),
+        )
+
+    def _manifest_paths(self, filename: str, repo_root: Path | None = None) -> list[Path]:
+        paths: list[Path] = [self._data_dir / "manifests" / filename]
+        bound_root = repo_root or self._get_canonical_repo_root()
+        if bound_root is not None:
+            repo_manifest = bound_root.resolve() / "manifests" / filename
+            if repo_manifest not in paths:
+                paths.append(repo_manifest)
+        return paths
+
+    def load_tombstones(
+        self,
+        repo_root: Path | None = None,
+        *,
+        strict: bool = False,
+    ) -> set[str]:
+        revoked: set[str] = set()
+        for path in self._manifest_paths("tombstones.jsonl", repo_root):
+            if not path.is_file():
+                continue
+            with path.open("r", encoding="utf-8", newline="") as fh:
+                for lineno, raw_line in enumerate(fh, start=1):
+                    stripped = raw_line.rstrip("\r\n").strip()
+                    if not stripped:
+                        continue
+                    try:
+                        obj = json.loads(stripped)
+                    except json.JSONDecodeError as exc:
+                        if strict:
+                            raise ValueError(
+                                f"malformed tombstone record in {path}:{lineno}"
+                            ) from exc
+                        continue
+                    if not isinstance(obj, dict):
+                        if strict:
+                            raise ValueError(f"malformed tombstone object in {path}:{lineno}")
+                        continue
+                    if isinstance(obj.get("target_id"), str):
+                        revoked.add(obj["target_id"])
+                    related = obj.get("revoked_event_ids")
+                    if isinstance(related, list):
+                        for eid in related:
+                            if isinstance(eid, str):
+                                revoked.add(eid)
+        return revoked
+
+    def _ingest_event_in_tx(self, event: RawEvent, tombstones: set[str]) -> bool:
+        if event.event_id in tombstones or event.session_id in tombstones:
+            return False
+
+        redacted_text = pre_redact(event.text)
+        redacted_files = tuple(pre_redact(f) for f in event.touched_files)
+        touched_json = json.dumps(list(redacted_files), ensure_ascii=False)
+        norm_event_ts = _normalize_utc_ts(event.event_ts)
+
+        self._conn.execute(
+            """
+            INSERT INTO raw_events (
+                event_id, session_id, user_turn_id, seq_no, machine_id, repo_scope,
+                git_head_sha, branch, touched_files, origin, trust,
+                event_ts, observed_at, role, text, raw_ref
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(event_id) DO UPDATE SET
+                session_id = excluded.session_id,
+                user_turn_id = excluded.user_turn_id,
+                seq_no = excluded.seq_no,
+                machine_id = excluded.machine_id,
+                repo_scope = excluded.repo_scope,
+                git_head_sha = excluded.git_head_sha,
+                branch = excluded.branch,
+                touched_files = excluded.touched_files,
+                origin = excluded.origin,
+                trust = excluded.trust,
+                event_ts = excluded.event_ts,
+                observed_at = excluded.observed_at,
+                role = excluded.role,
+                text = excluded.text,
+                raw_ref = excluded.raw_ref;
+            """,
+            (
+                event.event_id,
+                event.session_id,
+                event.user_turn_id,
+                event.seq_no,
+                event.machine_id,
+                event.repo_scope,
+                event.git_head_sha,
+                event.branch,
+                touched_json,
+                event.origin,
+                event.trust,
+                event.event_ts,
+                event.observed_at,
+                event.role,
+                redacted_text,
+                event.raw_ref,
+            ),
+        )
+
+        # Anti-echo invariant (SEC-04): munin_echo / trust=none is NEVER indexed into FTS5,
+        # and reclassifying an existing event as echo deletes any prior FTS/memory_docs row.
+        if event.origin == "munin_echo" or event.trust == "none":
+            self._conn.execute("DELETE FROM memory_docs WHERE event_id = ?;", (event.event_id,))
+            return True
+
+        tags_str = " ".join(redacted_files)
+        search_text = normalize_search_text(f"{redacted_text} {tags_str}")
+        doc_id = f"raw:{event.event_id}"
+        self._conn.execute(
+            """
+            INSERT INTO memory_docs (
+                doc_id, layer, origin, trust, repo_scope, session_id, event_id,
+                event_ts, status, title, tags, body, search_text
+            ) VALUES (?, 'raw_turn', ?, ?, ?, ?, ?, ?, 'active', '', ?, ?, ?)
+            ON CONFLICT(doc_id) DO UPDATE SET
+                origin = excluded.origin,
+                trust = excluded.trust,
+                repo_scope = excluded.repo_scope,
+                session_id = excluded.session_id,
+                event_ts = excluded.event_ts,
+                tags = excluded.tags,
+                body = excluded.body,
+                search_text = excluded.search_text;
+            """,
+            (
+                doc_id,
+                event.origin,
+                event.trust,
+                event.repo_scope,
+                event.session_id,
+                event.event_id,
+                norm_event_ts,
+                tags_str,
+                redacted_text,
+                search_text,
+            ),
+        )
+        return True
+
+    def ingest_event(self, event: RawEvent) -> None:
+        tombstones = self.load_tombstones()
+        self._ingest_event_in_tx(event, tombstones)
+        self._conn.commit()
+
+    def replace_session_events(
+        self,
+        session_id: str,
+        machine_id: str,
+        events: list[RawEvent],
+    ) -> int:
+        """Transactionally replace a session's active events in SQLite + FTS5."""
+        tombstones = self.load_tombstones()
+        live_ids: list[str] = []
+        ingested = 0
+        try:
+            for ev in events:
+                if self._ingest_event_in_tx(ev, tombstones):
+                    live_ids.append(ev.event_id)
+                    ingested += 1
+            if live_ids:
+                placeholders = ", ".join("?" for _ in live_ids)
+                self._conn.execute(
+                    "DELETE FROM memory_docs WHERE session_id = ? AND event_id IN ("  # noqa: S608
+                    "  SELECT event_id FROM raw_events WHERE session_id = ? AND machine_id = ? "
+                    f"  AND event_id NOT IN ({placeholders})"
+                    ");",
+                    [session_id, session_id, machine_id, *live_ids],
+                )
+                self._conn.execute(
+                    "DELETE FROM raw_events WHERE session_id = ? AND machine_id = ? "  # noqa: S608
+                    f"AND event_id NOT IN ({placeholders});",
+                    [session_id, machine_id, *live_ids],
+                )
+            else:
+                self._conn.execute(
+                    "DELETE FROM memory_docs WHERE session_id = ? AND event_id IN ("
+                    "  SELECT event_id FROM raw_events WHERE session_id = ? AND machine_id = ?"
+                    ");",
+                    (session_id, session_id, machine_id),
+                )
+                self._conn.execute(
+                    "DELETE FROM raw_events WHERE session_id = ? AND machine_id = ?;",
+                    (session_id, machine_id),
+                )
+            self._conn.commit()
+        except Exception:
+            self._conn.rollback()
+            raise
+        return ingested
+
+    def _upsert_claim_source_in_tx(self, link: ClaimSourceLink) -> None:
+        self._conn.execute(
+            """
+            INSERT INTO claim_sources (
+                claim_id, event_id, relation, claim_status, superseded_by, reason
+            ) VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(claim_id, event_id, relation) DO UPDATE SET
+                claim_status = excluded.claim_status,
+                superseded_by = excluded.superseded_by,
+                reason = excluded.reason;
+            """,
+            (
+                link.claim_id,
+                link.event_id,
+                link.relation,
+                link.claim_status,
+                link.superseded_by,
+                link.reason,
+            ),
+        )
+        self._conn.execute(
+            "UPDATE memory_docs SET status = ? WHERE event_id = ?;",
+            (link.claim_status, link.event_id),
+        )
+
+    def index_okf_claim(
+        self,
+        *,
+        claim_id: str,
+        event_id: str,
+        topic: str,
+        summary: str,
+        repo_scope: str,
+        origin: Origin,
+        trust: Trust,
+        status: ClaimStatus = "active",
+    ) -> None:
+        """Index an approved OKF v0.3 claim into `memory_docs` (layer='okf') for FTS5 recall."""
+        if origin == "munin_echo" or trust in ("none", "low"):
+            return
+        tombstones = self.load_tombstones()
+        if claim_id in tombstones or event_id in tombstones:
+            return
+        row = self._conn.execute(
+            "SELECT session_id, event_ts FROM raw_events WHERE event_id = ?;",
+            (event_id,),
+        ).fetchone()
+        if row is None:
+            return
+        redacted_summary = pre_redact(sanitize_utf8(summary))
+        redacted_topic = pre_redact(sanitize_utf8(topic))
+        search_text = normalize_search_text(f"{redacted_topic} {redacted_summary}")
+        doc_id = f"okf:{claim_id}"
+        self._conn.execute(
+            """
+            INSERT INTO memory_docs (
+                doc_id, layer, origin, trust, repo_scope, session_id, event_id,
+                event_ts, status, title, tags, body, search_text
+            ) VALUES (?, 'okf', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(doc_id) DO UPDATE SET
+                origin = excluded.origin,
+                trust = excluded.trust,
+                repo_scope = excluded.repo_scope,
+                status = excluded.status,
+                title = excluded.title,
+                tags = excluded.tags,
+                body = excluded.body,
+                search_text = excluded.search_text;
+            """,
+            (
+                doc_id,
+                origin,
+                trust,
+                pre_redact(sanitize_utf8(repo_scope)),
+                str(row["session_id"]),
+                event_id,
+                str(row["event_ts"]),
+                status,
+                redacted_topic,
+                redacted_topic,
+                redacted_summary,
+                search_text,
+            ),
+        )
+        self._conn.commit()
+
+    def link_claim_source(self, link: ClaimSourceLink) -> None:
+        tombstones = self.load_tombstones()
+        if link.claim_id in tombstones or link.event_id in tombstones:
+            return
+        redacted_reason = pre_redact(link.reason) if link.reason is not None else None
+        clean_link = ClaimSourceLink(
+            claim_id=link.claim_id,
+            event_id=link.event_id,
+            relation=link.relation,
+            claim_status=link.claim_status,
+            superseded_by=link.superseded_by,
+            reason=redacted_reason,
+        )
+        self._upsert_claim_source_in_tx(clean_link)
+        self._conn.commit()
+
+        entry = json.dumps(
+            {
+                "claim_id": clean_link.claim_id,
+                "event_id": clean_link.event_id,
+                "relation": clean_link.relation,
+                "claim_status": clean_link.claim_status,
+                "superseded_by": clean_link.superseded_by,
+                "reason": clean_link.reason,
+            },
+            ensure_ascii=False,
+        )
+        for path in self._manifest_paths("claim_sources.jsonl"):
+            _append_jsonl_durable(path, entry)
+
+    def _claim_state_for_event(self, event_id: str) -> tuple[ClaimStatus, str | None, str | None]:
+        rows = self._conn.execute(
+            """
+            SELECT claim_status, superseded_by, reason
+            FROM claim_sources
+            WHERE event_id = ?;
+            """,
+            (event_id,),
+        ).fetchall()
+        if not rows:
+            return "active", None, None
+
+        for target_status in ("revoked", "deprecated", "contested", "active"):
+            for row in rows:
+                if row["claim_status"] == target_status:
+                    return (
+                        cast(ClaimStatus, row["claim_status"]),
+                        str(row["superseded_by"]) if row["superseded_by"] is not None else None,
+                        str(row["reason"]) if row["reason"] is not None else None,
+                    )
+        return "active", None, None
+
+    def _follow_supersede_chain(
+        self,
+        start_claim_id: str,
+        where_sql: str,
+        where_params: list[Any],
+    ) -> list[str]:
+        """Follow multi-hop supersede chain (A -> B -> C) unfiltered, then enforce ACL on terminal events."""
+        visited_claims: set[str] = set()
+        queue: list[str] = [start_claim_id]
+        candidate_terminal_ids: list[str] = []
+
+        while queue:
+            cid = queue.pop(0)
+            if cid in visited_claims:
+                continue
+            visited_claims.add(cid)
+            rows = self._conn.execute(
+                "SELECT event_id, claim_status, superseded_by FROM claim_sources WHERE claim_id = ?;",
+                (cid,),
+            ).fetchall()
+            for row in rows:
+                if row["claim_status"] == "deprecated" and row["superseded_by"]:
+                    next_cid = str(row["superseded_by"])
+                    if next_cid not in visited_claims:
+                        queue.append(next_cid)
+                elif row["claim_status"] != "revoked":
+                    eid = str(row["event_id"])
+                    if eid not in candidate_terminal_ids:
+                        candidate_terminal_ids.append(eid)
+
+        if not candidate_terminal_ids:
+            return []
+
+        placeholders = ", ".join("?" for _ in candidate_terminal_ids)
+        sql = (
+            "SELECT d.event_id FROM memory_docs d "  # noqa: S608
+            f"WHERE d.event_id IN ({placeholders}) AND {where_sql};"
+        )
+        allowed_rows = self._conn.execute(sql, [*candidate_terminal_ids, *where_params]).fetchall()
+        allowed_set = {str(r["event_id"]) for r in allowed_rows}
+        return [eid for eid in candidate_terminal_ids if eid in allowed_set]
+
+    def _filter_where(
+        self,
+        req: RecallRequest,
+        *,
+        alias: str = "d",
+    ) -> tuple[str, list[Any]]:
+        clauses = [
+            f"{alias}.origin != 'munin_echo'",
+            f"{alias}.trust != 'none'",
+            f"{alias}.status != 'revoked'",
+        ]
+        params: list[Any] = []
+        if req.repo_scope is not None:
+            clauses.append(f"{alias}.repo_scope = ?")
+            params.append(req.repo_scope)
+        if req.time_from is not None:
+            clauses.append(f"{alias}.event_ts >= ?")
+            params.append(_normalize_utc_ts(req.time_from, strict=True))
+        if req.time_to is not None:
+            clauses.append(f"{alias}.event_ts <= ?")
+            params.append(_normalize_utc_ts(req.time_to, strict=True))
+        excluded = set(req.exclude_sessions)
+        if req.current_session_id:
+            excluded.add(req.current_session_id)
+        if excluded:
+            placeholders = ", ".join("?" for _ in excluded)
+            clauses.append(f"{alias}.session_id NOT IN ({placeholders})")
+            params.extend(sorted(excluded))
+        return " AND ".join(clauses), params
+
+    def recall(self, req: RecallRequest) -> RecallResponse:
+        if not req.queries or all(not q.strip() for q in req.queries):
+            return RecallResponse(
+                untrusted_data_banner=UNTRUSTED_DATA_BANNER,
+                hits=(),
+                empty_reason="empty_queries",
+            )
+
+        where_sql, where_params = self._filter_where(req, alias="d")
+        all_query_tokens: set[str] = set()
+        for q in req.queries:
+            all_query_tokens.update(
+                tok for tok in normalize_search_text(q).split() if tok not in _EN_STOPWORDS
+            )
+
+        # Bucket 1: Lexical FTS5 with source-family event_id deduplication (collapsing raw_turn/okf)
+        # and capped per-session hits (<=3/session) ordered by BM25 + distinct query-term coverage.
+        event_rrf: dict[str, float] = {}
+        for q in req.queries:
+            if not q.strip():
+                continue
+            q_content_tokens = {
+                tok for tok in normalize_search_text(q).split() if tok not in _EN_STOPWORDS
+            }
+            stages = build_relaxed_fts_queries(q)
+            matched_for_query: list[sqlite3.Row] = []
+            stage_weight = 1.0
+            for expr, weight in stages:
+                sql = (
+                    "WITH fts_hits AS MATERIALIZED ( "  # noqa: S608
+                    "  SELECT d.event_id, d.session_id, d.search_text, d.layer, bm25(memory_fts) AS bm25_score "
+                    "  FROM memory_fts "
+                    "  JOIN memory_docs d ON d.rowid = memory_fts.rowid "
+                    f"  WHERE memory_fts MATCH ? AND {where_sql} "
+                    "), dedup_ev AS ( "
+                    "  SELECT event_id, session_id, "
+                    "         MAX(search_text) AS search_text, "
+                    "         MIN(bm25_score) AS bm25_score, "
+                    "         MAX(CASE WHEN layer = 'okf' THEN 1 ELSE 0 END) AS has_okf "
+                    "  FROM fts_hits "
+                    "  GROUP BY event_id, session_id "
+                    "), ranked AS ( "
+                    "  SELECT event_id, session_id, search_text, bm25_score, has_okf, "
+                    "         ROW_NUMBER() OVER (PARTITION BY session_id ORDER BY bm25_score ASC) AS sess_rank "
+                    "  FROM dedup_ev "
+                    ") "
+                    "SELECT event_id, session_id, search_text, bm25_score, has_okf, sess_rank "
+                    "FROM ranked "
+                    "WHERE sess_rank <= 3 "
+                    "ORDER BY bm25_score ASC "
+                    "LIMIT ?;"
+                )
+                rows = self._conn.execute(
+                    sql, [expr, *where_params, _LEXICAL_BUCKET_LIMIT * 4]
+                ).fetchall()
+                if rows:
+                    matched_for_query = rows
+                    stage_weight = weight
+                    break
+
+            # Rerank fetched candidates by distinct content-token coverage + BM25 rank + OKF boost
+            reranked: list[tuple[float, str, int]] = []
+            denom = max(1, len(q_content_tokens))
+            for bm25_rank, row in enumerate(matched_for_query, start=1):
+                ev_id = str(row["event_id"])
+                sess_rank = int(row["sess_rank"])
+                has_okf = int(row["has_okf"])
+                doc_tokens = set(str(row["search_text"]).split())
+                coverage = len(doc_tokens & q_content_tokens) / denom
+                dedup_factor = 1.0 if sess_rank == 1 else (0.85 if sess_rank == 2 else 0.65)
+                okf_boost = 1.08 if has_okf else 1.0
+                combined = (
+                    stage_weight
+                    * dedup_factor
+                    * okf_boost
+                    * (coverage * 0.70 + (1.0 / (_RRF_K + bm25_rank)) * 18.0)
+                )
+                reranked.append((combined, ev_id, sess_rank))
+
+            reranked.sort(key=lambda x: x[0], reverse=True)
+            for final_rank, (score_val, ev_id, _sr) in enumerate(
+                reranked[: _LEXICAL_BUCKET_LIMIT * 2], start=1
+            ):
+                event_rrf[ev_id] = event_rrf.get(ev_id, 0.0) + score_val + (
+                    stage_weight / (_RRF_K + final_rank)
+                )
+
+        lexical_ids = [
+            ev_id
+            for ev_id, _ in sorted(event_rrf.items(), key=lambda kv: kv[1], reverse=True)[
+                :_LEXICAL_BUCKET_LIMIT
+            ]
+        ]
+
+        # Bucket 2: Reserved Same-Repo Recency bucket (only items overlapping query tokens)
+        candidate_ids: list[str] = list(lexical_ids)
+        candidate_set = set(candidate_ids)
+        if req.repo_scope is not None and all_query_tokens:
+            recency_sql = (
+                "SELECT d.event_id, d.search_text "  # noqa: S608
+                "FROM memory_docs d "
+                f"WHERE {where_sql} "
+                "ORDER BY d.event_ts DESC "
+                "LIMIT ?;"
+            )
+            rec_rows = self._conn.execute(
+                recency_sql, [*where_params, _RECENCY_BUCKET_LIMIT * 2]
+            ).fetchall()
+            added_recency = 0
+            for row in rec_rows:
+                ev_id = str(row["event_id"])
+                if ev_id in candidate_set:
+                    continue
+                doc_tokens = set(str(row["search_text"]).split())
+                if doc_tokens & all_query_tokens:
+                    candidate_ids.append(ev_id)
+                    candidate_set.add(ev_id)
+                    event_rrf[ev_id] = event_rrf.get(ev_id, 0.0) + (
+                        0.4 / (_RRF_K + added_recency + 1)
+                    )
+                    added_recency += 1
+                    if added_recency >= _RECENCY_BUCKET_LIMIT:
+                        break
+
+        # Multi-hop supersede resolution filtered by exact request ACL/time/session predicates
+        extra_replacements: list[str] = []
+        for ev_id in list(candidate_ids):
+            status, sup_by, _ = self._claim_state_for_event(ev_id)
+            if status == "deprecated" and sup_by:
+                for rep_id in self._follow_supersede_chain(sup_by, where_sql, where_params):
+                    if rep_id not in candidate_set:
+                        extra_replacements.append(rep_id)
+                        candidate_set.add(rep_id)
+                        event_rrf[rep_id] = max(
+                            event_rrf.get(rep_id, 0.0), event_rrf.get(ev_id, 0.0) + 0.01
+                        )
+        candidate_ids.extend(extra_replacements)
+
+        if not candidate_ids:
+            return RecallResponse(
+                untrusted_data_banner=UNTRUSTED_DATA_BANNER,
+                hits=(),
+                empty_reason="no_matches",
+            )
+
+        placeholders = ", ".join("?" for _ in candidate_ids)
+        raw_rows = self._conn.execute(
+            f"SELECT * FROM raw_events WHERE event_id IN ({placeholders});",  # noqa: S608
+            candidate_ids,
+        ).fetchall()
+        row_by_id = {str(r["event_id"]): r for r in raw_rows}
+
+        scored: list[tuple[float, sqlite3.Row, ClaimStatus, str | None, str | None]] = []
+        for ev_id in candidate_ids:
+            raw_row = row_by_id.get(ev_id)
+            if raw_row is None:
+                continue
+            status, sup_by, reason = self._claim_state_for_event(ev_id)
+            if status == "revoked":
+                continue
+
+            doc_tokens = set(normalize_search_text(str(raw_row["text"])).split())
+            overlap = (
+                len(doc_tokens & all_query_tokens) / max(1, len(all_query_tokens))
+                if all_query_tokens
+                else 0.0
+            )
+            trust_val = cast(Trust, str(raw_row["trust"]))
+            trust_bonus = TRUST_RANK[trust_val] / 3.0
+            status_penalty = 0.25 if status == "deprecated" else 0.0
+            final_score = (
+                event_rrf.get(ev_id, 0.0) * 10.0
+                + 0.35 * overlap
+                + 0.10 * trust_bonus
+                - status_penalty
+            )
+            scored.append((final_score, raw_row, status, sup_by, reason))
+
+        scored.sort(key=lambda item: item[0], reverse=True)
+
+        offset = 0
+        if req.cursor is not None:
+            try:
+                offset = max(0, int(req.cursor))
+            except ValueError:
+                offset = 0
+
+        paged = scored[offset:]
+        selected_hits: list[RecallHit] = []
+        used_tokens = _approx_tokens(UNTRUSTED_DATA_BANNER)
+        consumed = 0
+
+        for _, row, status, sup_by, reason in paged:
+            ev_id = str(row["event_id"])
+            raw_text = str(row["text"])
+            if status == "deprecated" and not req.include_superseded:
+                snippet = f"[Superseded by {sup_by or 'newer claim'}: {reason or 'deprecated'}]"
+            else:
+                per_hit_chars = max(320, min(1000, req.max_tokens * 2))
+                snippet = _extract_centered_snippet(
+                    raw_text, all_query_tokens, max_chars=per_hit_chars
+                )
+
+            touched = tuple(json.loads(str(row["touched_files"])))
+            stale_warning = check_stale_code(
+                worktree_root=req.worktree_root,
+                git_head_sha=str(row["git_head_sha"]) if row["git_head_sha"] is not None else None,
+                touched_files=touched,
+            )
+
+            hit = RecallHit(
+                event_id=ev_id,
+                session_id=str(row["session_id"]),
+                user_turn_id=str(row["user_turn_id"]),
+                event_ts=str(row["event_ts"]),
+                status=status,
+                origin=cast(Origin, str(row["origin"])),
+                trust=cast(Trust, str(row["trust"])),
+                snippet=snippet,
+                raw_ref=str(row["raw_ref"]),
+                superseded_by=sup_by,
+                supersede_reason=reason,
+                stale_code_warning=stale_warning,
+            )
+            hit_tokens = _hit_token_cost(hit)
+            if selected_hits and used_tokens + hit_tokens > req.max_tokens:
+                break
+            if not selected_hits and used_tokens + hit_tokens > req.max_tokens:
+                overhead = hit_tokens - _approx_tokens(snippet)
+                remaining = max(16, req.max_tokens - used_tokens - overhead)
+                truncated_snippet, _ = _truncate_to_tokens(snippet, remaining)
+                hit = RecallHit(
+                    event_id=hit.event_id,
+                    session_id=hit.session_id,
+                    user_turn_id=hit.user_turn_id,
+                    event_ts=hit.event_ts,
+                    status=hit.status,
+                    origin=hit.origin,
+                    trust=hit.trust,
+                    snippet=truncated_snippet,
+                    raw_ref=hit.raw_ref,
+                    superseded_by=hit.superseded_by,
+                    supersede_reason=hit.supersede_reason,
+                    stale_code_warning=hit.stale_code_warning,
+                )
+                hit_tokens = _hit_token_cost(hit)
+
+            selected_hits.append(hit)
+            used_tokens += hit_tokens
+            consumed += 1
+
+        selected_hits.sort(key=lambda h: (_normalize_utc_ts(h.event_ts), h.event_id))
+        has_more = (offset + consumed) < len(scored)
+        next_cursor = str(offset + consumed) if has_more else None
+
+        return RecallResponse(
+            untrusted_data_banner=UNTRUSTED_DATA_BANNER,
+            hits=tuple(selected_hits),
+            has_more=has_more,
+            next_cursor=next_cursor,
+            empty_reason=None if selected_hits else "token_budget_exhausted",
+            approx_tokens=used_tokens,
+        )
+
+    def inspect_raw(
+        self,
+        event_id: str,
+        *,
+        allowed_repo_scope: str,
+        window_user_turns: int = 1,
+        max_tokens: int = 2000,
+        include_thinking: bool = False,
+    ) -> InspectResponse:
+        validate_event_id(event_id)
+        target = self._conn.execute(
+            "SELECT * FROM raw_events WHERE event_id = ?;",
+            (event_id,),
+        ).fetchone()
+        if target is None:
+            return InspectResponse(
+                event_id=event_id,
+                text_availability="unavailable",
+                thinking_availability="unavailable",
+                text="",
+                thinking=None,
+                warnings=("event_not_found",),
+            )
+
+        if str(target["repo_scope"]) != allowed_repo_scope:
+            # Generic denial: never leak target's actual repo_scope.
+            raise PermissionError("repo_scope ACL denied")
+
+        session_id = str(target["session_id"])
+        machine_id = str(target["machine_id"])
+        target_turn = str(target["user_turn_id"])
+        # Enforce repo_scope + machine_id ACL on EVERY row in the surrounding window.
+        session_rows = self._conn.execute(
+            "SELECT event_id, user_turn_id, role, text FROM raw_events "
+            "WHERE session_id = ? AND repo_scope = ? AND machine_id = ? "
+            "ORDER BY seq_no ASC;",
+            (session_id, allowed_repo_scope, machine_id),
+        ).fetchall()
+
+        turn_order: list[str] = []
+        for row in session_rows:
+            tid = str(row["user_turn_id"])
+            if tid not in turn_order:
+                turn_order.append(tid)
+
+        if target_turn in turn_order:
+            target_turn_idx = turn_order.index(target_turn)
+            lo = max(0, target_turn_idx - max(0, window_user_turns))
+            hi = min(len(turn_order), target_turn_idx + max(0, window_user_turns) + 1)
+            allowed_turns = set(turn_order[lo:hi])
+        else:
+            target_turn_idx = 0
+            allowed_turns = {target_turn}
+
+        window_rows = [row for row in session_rows if str(row["user_turn_id"]) in allowed_turns]
+
+        # Prioritize budget: target event -> same user_turn -> nearest neighbouring turns.
+        turn_index_map = {tid: i for i, tid in enumerate(turn_order)}
+        priority_indices = sorted(
+            range(len(window_rows)),
+            key=lambda pos: (
+                0 if str(window_rows[pos]["event_id"]) == event_id else 1,
+                abs(
+                    turn_index_map.get(str(window_rows[pos]["user_turn_id"]), target_turn_idx)
+                    - target_turn_idx
+                ),
+                pos,
+            ),
+        )
+
+        kept_entries: dict[int, str] = {}
+        remaining_tokens = max(1, max_tokens)
+        was_truncated = False
+
+        for pos in priority_indices:
+            row = window_rows[pos]
+            line = f"[{row['role']}] {row['text']}"
+            cost = _approx_tokens(line)
+            if cost <= remaining_tokens:
+                kept_entries[pos] = line
+                remaining_tokens -= cost
+            elif str(row["event_id"]) == event_id:
+                cut_line, _ = _truncate_to_tokens(line, remaining_tokens)
+                kept_entries[pos] = cut_line
+                remaining_tokens = 0
+                was_truncated = True
+            else:
+                was_truncated = True
+
+        truncated_text = "\n".join(kept_entries[pos] for pos in sorted(kept_entries))
+        availability: InspectAvailability = "truncated" if was_truncated else "available"
+
+        warnings: list[str] = [UNTRUSTED_DATA_BANNER]
+        if include_thinking:
+            warnings.append("thinking_excluded_by_default_policy")
+
+        return InspectResponse(
+            event_id=event_id,
+            text_availability=availability,
+            thinking_availability="unavailable",
+            text=truncated_text,
+            thinking=None,
+            warnings=tuple(warnings),
+        )
+
+    def forget_source(self, target_id: str) -> None:
+        validate_event_id(target_id)
+        # If target_id is a claim_id, also cascade-revoke all backing event_ids.
+        claim_rows = self._conn.execute(
+            "SELECT event_id FROM claim_sources WHERE claim_id = ?;",
+            (target_id,),
+        ).fetchall()
+        revoked_event_ids = sorted({str(r["event_id"]) for r in claim_rows})
+
+        entry = json.dumps(
+            {
+                "target_id": target_id,
+                "revoked_event_ids": revoked_event_ids,
+                "revoked_at": datetime.now(UTC).isoformat(),
+            },
+            ensure_ascii=False,
+        )
+        for path in self._manifest_paths("tombstones.jsonl"):
+            _append_jsonl_durable(path, entry)
+
+        all_targets = [target_id, *revoked_event_ids]
+        placeholders = ", ".join("?" for _ in all_targets)
+        self._conn.execute(
+            f"DELETE FROM raw_events WHERE event_id IN ({placeholders}) OR session_id = ?;",  # noqa: S608
+            [*all_targets, target_id],
+        )
+        self._conn.execute(
+            f"DELETE FROM memory_docs WHERE event_id IN ({placeholders}) OR session_id = ?;",  # noqa: S608
+            [*all_targets, target_id],
+        )
+        self._conn.execute(
+            f"UPDATE claim_sources SET claim_status = 'revoked' WHERE event_id IN ({placeholders}) OR claim_id = ?;",  # noqa: S608
+            [*all_targets, target_id],
+        )
+        self._conn.commit()
+
+    def _replay_claim_sources_manifest(
+        self,
+        repo_root: Path,
+        tombstones: set[str],
+        restored_event_ids: set[str],
+    ) -> None:
+        for path in self._manifest_paths("claim_sources.jsonl", repo_root):
+            if not path.is_file():
+                continue
+            with path.open("r", encoding="utf-8", newline="") as fh:
+                for raw_line in fh:
+                    stripped = raw_line.rstrip("\r\n").strip()
+                    if not stripped:
+                        continue
+                    try:
+                        obj = json.loads(stripped)
+                        if not isinstance(obj, dict):
+                            continue
+                        link = ClaimSourceLink(
+                            claim_id=str(obj["claim_id"]),
+                            event_id=str(obj["event_id"]),
+                            relation=cast(Any, str(obj["relation"])),
+                            claim_status=cast(ClaimStatus, str(obj.get("claim_status", "active"))),
+                            superseded_by=(
+                                str(obj["superseded_by"])
+                                if obj.get("superseded_by") is not None
+                                else None
+                            ),
+                            reason=(
+                                pre_redact(str(obj["reason"]))
+                                if obj.get("reason") is not None
+                                else None
+                            ),
+                        )
+                    except (json.JSONDecodeError, KeyError, ValueError, TypeError):
+                        continue
+                    if link.claim_id in tombstones or link.event_id in tombstones:
+                        continue
+                    if link.event_id in restored_event_ids:
+                        self._upsert_claim_source_in_tx(link)
+
+    def rebuild_from_repo(self, repo_root: Path) -> RebuildReport:
+        resolved_root = repo_root.resolve()
+        raw_dir = resolved_root / "raw"
+        if not raw_dir.is_dir():
+            raise FileNotFoundError(f"canonical raw directory not found: {raw_dir}")
+
+        tombstones = self.load_tombstones(resolved_root, strict=True)
+        quarantined: list[str] = []
+        seen_event_ids: set[str] = set()
+        restored = 0
+        duplicates = 0
+
+        try:
+            self._set_canonical_repo_root(resolved_root)
+            self._conn.execute("DELETE FROM memory_docs;")
+            self._conn.execute("DELETE FROM raw_events;")
+            self._conn.execute("DELETE FROM claim_sources;")
+
+            for chunk_path in sorted(raw_dir.rglob("*.jsonl")):
+                if not chunk_path.is_file():
+                    continue
+                rel_name = str(chunk_path.relative_to(resolved_root))
+                try:
+                    parsed_events = _parse_jsonl_chunk(chunk_path)
+                    corrupt = False
+                except (OSError, json.JSONDecodeError, ValueError, KeyError, TypeError):
+                    parsed_events = []
+                    corrupt = True
+
+                if corrupt:
+                    quarantined.append(rel_name)
+                    continue
+
+                for ev in parsed_events:
+                    if ev.event_id in tombstones or ev.session_id in tombstones:
+                        continue
+                    if ev.event_id in seen_event_ids:
+                        duplicates += 1
+                        continue
+                    seen_event_ids.add(ev.event_id)
+                    if self._ingest_event_in_tx(ev, tombstones):
+                        restored += 1
+
+            self._replay_claim_sources_manifest(resolved_root, tombstones, seen_event_ids)
+            self._conn.commit()
+        except Exception:
+            self._conn.rollback()
+            raise
+
+        return RebuildReport(
+            restored_events=restored,
+            duplicate_extractions=duplicates,
+            quarantined_chunks=tuple(quarantined),
+        )
