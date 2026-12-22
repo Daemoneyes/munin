@@ -15,7 +15,7 @@
 Munin 从 **5 条克制而硬核的工程原则** 出发：
 
 1. **Raw-First，一切以 Git 纯文本为唯一真相源**：经过前置脱敏的不可变 JSONL 原始分片与纯文本 Markdown 存在你自己的私有 Git 仓库里；本地 SQLite3 FTS5 数据库只是派生缓存，随时可删并 100% 确定性重建。
-2. **Bitter Lesson：多轮 Agent 词法检索优于重型向量库**：*ReFind*（`arXiv:2608.12888`）表明，让 Coding Agent 迭代换词检索词法索引，在长程记忆任务上可追平甚至超越重型向量方案，且无语义污染（`Contamination@5`）。Munin 使用 SQLite 原生 **FTS5 + BM25**，辅以命中词覆盖度重排与关键词居中窗口截取。
+2. **Agent 记忆的 Bitter Lesson（把压缩推迟到查询时）**：正如 Arjun Kumar 的 [*The bitter lesson for agent memory*](https://hatchery.build/blog/the-bitter-lesson-for-agent-memory)（2026 年 12 月）与 *ReFind*（`arXiv:2608.12888`）所验证的，让 Agent 直接在不可变原始事件日志上做闭环 SQLite FTS5 检索，即可在主流记忆基准上追平甚至击败重型向量/图谱方案（成本仅为其 1/10–1/20），且随模型智力自然扩展。Munin 把 OKF v0.3 Wiki 定位为原始日志之上的**派生视图与物化缓存（Information Scent）**——既能显著加速和辅助中轻量模型、减少检索跳数，又保证强模型随时能通过 `inspect_raw` 下钻原始日志，绝不因过早压缩丢失信息。
 3. **不可变权威格（`origin` + `trust` 信任隔离）**：编程会话混杂了用户拍板、AI 推理、本地工具输出、外部不可信网页/PR、以及记忆系统自身的回声。Munin 在摄入时确定性打标（`high > medium > low > none`）：
    - `none`（`munin_echo`）：全链路丢弃，彻底杜绝 *Memory Echo* 自循环污染（`arXiv:2610.17763`）；
    - `low`（`external_untrusted`）：强制隔离，永远不能进入 Active OKF，禁止 `SUPERSEDE` 或 `PROCEDURE`；
@@ -61,6 +61,7 @@ Munin 的核心架构取舍与 Verifier 闸门均来自以下文献与公开基�
 
 | 主题 | 论文 / 参考来源 | 在 Munin 中的具体落地 |
 |---|---|---|
+| **Bitter Lesson 与原始日志闭环检索** | [*The bitter lesson for agent memory*](https://hatchery.build/blog/the-bitter-lesson-for-agent-memory)（Arjun Kumar / Hatchery, 2026-12） | Munin 的核心思想源头：保留不可变原始事件日志 + SQLite FTS5 闭环检索，把压缩推迟到查询时；OKF Wiki 仅作为原始日志之上的派生视图与物化缓存（提升检索信息气味、减少跳数），而非替代原始日志。 |
 | **分层记忆与自顶向下检索** | *xMemory: Beyond RAG for Agent Memory: Retrieval by Decoupling and Aggregation*（Hu et al., NeurIPS 2026, `arXiv:2602.02007`） | 直接启发了 Munin 的四层记忆层次（原始消息 → 会话片段 → 原子语义 Claim → 规范主题页/Hub）、≥30 条自适应两级 `SPLIT` 去冗余机制、以及自顶向下渐进式 MCP 检索（`list_topics` L0 → `read_topic` L1 → `inspect_raw` L2）。 |
 | **多轮 Agent 迭代检索** | *ReFind*（`arXiv:2608.12888`, Table 4） | 证明多轮迭代词法检索 + 会话去重显著优于单轮检索；`recall` 原生支持多 query、时间窗、已看会话排除与分页。 |
 | **记忆回声循环污染** | *Memory Echo*（`arXiv:2610.17763`） | 记忆系统自身输出被二次摄入会放大幻觉；`munin_echo`（`trust="none"`）在摄入、FTS5、提取、合并四层全链路拦截。 |
