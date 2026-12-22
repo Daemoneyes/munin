@@ -16,12 +16,12 @@ Dataset: `longmemeval_s_cleaned.json` (all 500 questions, real `haystack_dates` 
 
 | Category | n | `rg` Lexical | **`Munin` Lexical (FTS5)** | Delta (`Munin − rg`) | **`Munin` 1-Pass Official QA (`haiku-5.5`)** |
 |---|---:|---:|---:|---:|---:|
-| `abstention` | 30 | 100.0% | **100.0%** | `0.0%` | 50.0% |
-| `information_extraction` | 150 | 48.0% | **48.7%** | **`+0.7%`** | **70.0%** |
-| `knowledge_update` | 72 | 68.1% | **73.6%** | **`+5.5%`** | **73.6%** |
-| `multi_session` | 121 | 30.6% | **33.9%** | **`+3.3%`** | **43.0%** |
-| `temporal_reasoning` | 127 | 18.1% | **22.8%** | **`+4.7%`** | **55.9%** |
-| **OVERALL (Full Set)** | **500** | **42.2%** | **45.2%** | **`+3.0%` (+15 items)** | **59.2%** |
+| `abstention` | 30 | 100.0% | **100.0%** | `0.0%` | **60.0%** |
+| `information_extraction` | 150 | 48.0% | **50.0%** | **`+2.0%`** | **70.7%** |
+| `knowledge_update` | 72 | 68.1% | **73.6%** | **`+5.5%`** | **81.9%** |
+| `multi_session` | 121 | 30.6% | **33.9%** | **`+3.3%`** | **45.5%** |
+| `temporal_reasoning` | 127 | 18.1% | **22.8%** | **`+4.7%`** | **56.7%** |
+| **OVERALL (Full Set)** | **500** | **42.2%** | **45.6%** | **`+3.4%` (+17 items)** | **62.0%** |
 
 ### Retrieval vs. Reader Attribution (100-Question Stratified 4-Arm Control, `claude-haiku-5.5`)
 
@@ -34,7 +34,7 @@ To separate retrieval loss from reader loss under the exact same official protoc
 | `Munin` Multi-Turn (`≤5` turns) | 3.26 | **85.0%** | **70.0%** | 45.0% | 30.0% | 20.0% | 50.0% |
 | **`Oracle` Gold Sessions (ceiling)** | — | 55.0% | 90.0% | 90.0% | 60.0% | 75.0% | **74.0%** |
 
-- **Takeaway**: Zero-vector, single-pass `Munin` (`59.0%` / `59.2%` full 500) already captures **80% of the raw-transcript Oracle ceiling (`74.0%`)** and outperforms `rg` multi-turn (`53.0%`) at 1/3 the tool calls. Closing the remaining 15-point retrieval gap to Oracle on conversational benchmarks requires semantic synonym recall (optional local embedding channel), while exceeding raw-transcript Oracle (as heavy write-time systems like Hindsight do at 85–94%) requires write-time structured distillation.
+- **Takeaway**: Zero-vector, single-pass `Munin` (**`62.0%`** full 500; `59.0%` 100-Q control) captures **~84% of the raw-transcript Oracle ceiling (`74.0%`)** and outperforms `rg` multi-turn (`53.0%`) at 1/3 the tool calls. Closing the remaining retrieval gap to Oracle on conversational benchmarks requires semantic synonym recall (optional local embedding channel), while exceeding raw-transcript Oracle (as heavy write-time systems like Hindsight do at 85–94%) requires write-time structured distillation.
 
 ---
 
@@ -45,14 +45,14 @@ Setup: Single-shot `munin recall` (≤2,000 tokens, zero vector DB) + `claude-ha
 
 | Category | n | `Munin` Single-Shot QA (`haiku-5.5`) |
 |---|---:|---:|
-| Cat 1 (`multi_hop`) | 282 | 27.7% |
-| Cat 2 (`temporal`) | 321 | 45.8% |
-| Cat 3 (`open_domain`) | 96 | 13.5% |
-| Cat 4 (`single_hop`) | 841 | 58.0% |
-| **Headline — Standard Answerable (Cat 1–4)** | **1,540** | **47.1%** |
-| *Separate — Adversarial / Unanswerable (Cat 5)* | *446* | *78.5%* |
+| Cat 1 (`multi_hop`) | 282 | 27.0% |
+| Cat 2 (`temporal`) | 321 | 43.0% |
+| Cat 3 (`open_domain`) | 96 | 10.4% |
+| Cat 4 (`single_hop`) | 841 | 55.9% |
+| **Headline — Standard Answerable (Cat 1–4)** | **1,540** | **45.1%** |
+| *Separate — Adversarial / Unanswerable (Cat 5)* | *446* | **81.8%** |
 
-**Key Takeaway**: Single-shot lexical `recall` handles `single_hop` (58.0%), `temporal` (45.8%), and `adversarial` abstention (78.5%) cleanly without embeddings, while `multi_hop` (27.7%) and `open_domain` (13.5%) again highlight the ceiling of single-shot retrieval compared to multi-turn agentic search.
+**Key Takeaway**: Single-shot lexical `recall` handles `single_hop` (55.9%), `temporal` (43.0%), and `adversarial` abstention (81.8%) cleanly without embeddings, while `multi_hop` (27.0%) and `open_domain` (10.4%) again highlight the ceiling of single-shot retrieval compared to multi-turn agentic search.
 
 ---
 
@@ -80,8 +80,8 @@ Official metric: `reward = 1 - regret / 15` (`regret = exploratory_queries` if c
 ## 4. Summary of Honest Findings
 
 1. **What is validated**:
-   - Full 500/500 LongMemEval-S lexical FTS5 reaches **45.2%** vs. **`rg` 42.2%** (`+3.0%`, `+15/500` items, beating or tying `rg` in all 5 categories).
-   - Under the official LongMemEval protocol, single-shot `Munin` (`59.2%` full 500; `59.0%` 100-Q control) captures **80% of the raw-transcript Oracle ceiling (`74.0%`)** and outperforms `rg` multi-turn (`53.0%`) with 1/3 the tool calls.
+   - Full 500/500 LongMemEval-S lexical FTS5 reaches **45.6%** vs. **`rg` 42.2%** (`+3.4%`, `+17/500` items, beating or tying `rg` in all 5 categories).
+   - Under the official LongMemEval protocol, single-shot `Munin` (**`62.0%`** full 500, including **`81.9%`** on `knowledge_update`; `59.0%` 100-Q control) captures **~84% of the raw-transcript Oracle ceiling (`74.0%`)** and outperforms `rg` multi-turn (`53.0%`) with 1/3 the tool calls.
    - Unconditional proactive OKF Wiki prompt injection causes severe post-drift negative transfer (`0.0000` post-drift reward on CL-Bench) and is rejected in favor of pointer-only L0/turn probes + read-only pull MCP.
 2. **Where headroom & next evaluations lie**:
    - **Closing the remaining 15-point retrieval gap on chat benchmarks**: Optional local embedding channel (e.g., `sqlite-vec`) for synonym/paraphrase recall without sacrificing zero-cloud single-file portability.
