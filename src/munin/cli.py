@@ -185,6 +185,14 @@ def build_parser() -> argparse.ArgumentParser:
     approve_parser.add_argument("--digest", default=None, help="Optional SHA-256 of reviewed Markdown.")
     approve_parser.add_argument("--data-dir", type=Path, default=None)
 
+    stats_parser = subparsers.add_parser(
+        "stats",
+        help="Show local telemetry funnel (probe hit/inject/timeout rates, MCP adoption, ingest health).",
+    )
+    stats_parser.add_argument("--data-dir", type=Path, default=None)
+    stats_parser.add_argument("--days", type=int, default=7)
+    stats_parser.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
+
     subparsers.add_parser(
         "eval-poisoning",
         help="Run the 20-case L1-L4 adversarial poisoning regression gate.",
@@ -445,6 +453,39 @@ def main(argv: Sequence[str] | None = None) -> int:
                 max_pointers=int(args.max_pointers),
             )
             print(json.dumps(dataclasses.asdict(res), ensure_ascii=False))
+            return 0
+        finally:
+            rt.close()
+
+    if args.command == "stats":
+        rt = create_runtime(args.data_dir)
+        try:
+            if not isinstance(rt, SqliteMuninRuntime):
+                return 1
+            summary = rt.summarize_telemetry(days=max(1, int(args.days)))
+            if args.json:
+                print(json.dumps(summary, ensure_ascii=False, indent=2))
+            else:
+                pr = summary["probe"]
+                mc = summary["mcp"]
+                ig = summary["ingest"]
+                print(f"=== Munin Local Telemetry (last {summary['window_days']}d) ===")
+                print(
+                    f"Probe  : total={pr['total']} (non_trivial={pr['non_trivial']}, trivial_skip={pr['trivial_skipped']}) "
+                    f"| fts_hit={pr['fts_hit_rate']*100:.1f}% | inject={pr['inject_rate']*100:.1f}% "
+                    f"| decision(ok={pr['decision_approved']}, drop={pr['decision_dropped']}, timeout={pr['decision_timeout']}) "
+                    f"| p50={pr['p50_ms']}ms p95={pr['p95_ms']}ms"
+                )
+                print(
+                    f"MCP    : total={mc['total_calls']} by_tool={mc['by_tool']} "
+                    f"| recall_zero={mc['recall_zero_hit_rate']*100:.1f}% | stale_hits={mc['stale_warning_hits']} "
+                    f"| acl_denied={mc['acl_denied']} | p50={mc['p50_ms']}ms p95={mc['p95_ms']}ms"
+                )
+                print(
+                    f"Ingest : runs={ig['runs']} (single_file={ig['single_file_runs']}) "
+                    f"| scanned={ig['sessions_scanned']} ingested={ig['events_ingested']} failed={ig['failed_files']} "
+                    f"| p50={ig['p50_ms']}ms p95={ig['p95_ms']}ms"
+                )
             return 0
         finally:
             rt.close()

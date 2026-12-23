@@ -11,6 +11,7 @@ import re
 import shutil
 import socket
 import subprocess
+import time
 from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -586,6 +587,7 @@ def ingest_omp_sessions(
     session_file: Path | None = None,
 ) -> IngestReport:
     """Scan OMP main-session JSONLs (or one dirty session_file), write <=512 KiB chunks, and sync DB."""
+    t0 = time.monotonic()
     scanned = 0
     ingested = 0
     chunks_written: list[str] = []
@@ -661,6 +663,17 @@ def ingest_omp_sessions(
             except (OSError, UnicodeError, ValueError, TypeError):
                 failed.append(rel)
 
+    if isinstance(runtime, SqliteMuninRuntime):
+        runtime.record_telemetry(
+            "ingest_omp",
+            {
+                "single_file": session_file is not None,
+                "sessions_scanned": scanned,
+                "events_ingested": ingested,
+                "failed_files": len(failed),
+                "latency_ms": round((time.monotonic() - t0) * 1000.0, 1),
+            },
+        )
     return IngestReport(
         sessions_scanned=scanned,
         events_ingested=ingested,

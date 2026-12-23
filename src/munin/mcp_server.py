@@ -6,6 +6,7 @@ import dataclasses
 import json
 import sqlite3
 import sys
+import time
 from pathlib import Path
 from typing import IO, Any
 
@@ -248,12 +249,35 @@ def handle_mcp_request(
         return _jsonrpc_result(req_id, {"tools": list(TOOL_DEFINITIONS)})
 
     if method == "tools/call":
+        t0 = time.monotonic()
         name = params.get("name")
         args = params.get("arguments")
         if not isinstance(args, dict):
             return _jsonrpc_error(req_id, -32602, "arguments must be an object")
 
+        def _log_mcp(
+            tool_name: str,
+            *,
+            is_error: bool = False,
+            acl_denied: bool = False,
+            hit_count: int | None = None,
+            stale_warnings: int | None = None,
+        ) -> None:
+            if isinstance(runtime, SqliteMuninRuntime):
+                payload_meta: dict[str, Any] = {
+                    "tool": tool_name,
+                    "is_error": is_error,
+                    "acl_denied": acl_denied,
+                    "latency_ms": round((time.monotonic() - t0) * 1000.0, 1),
+                }
+                if hit_count is not None:
+                    payload_meta["hit_count"] = hit_count
+                if stale_warnings is not None:
+                    payload_meta["stale_warnings"] = stale_warnings
+                runtime.record_telemetry("mcp_call", payload_meta, repo_scope=bound_repo_scope)
+
         if name == "list_topics":
+            _log_mcp("list_topics")
             if bound_canonical_repo is None:
                 return _jsonrpc_result(
                     req_id,
@@ -303,6 +327,7 @@ def handle_mcp_request(
             raw_md = page_path.read_text(encoding="utf-8")
             updated_at, claim_count, repo_tags = parse_okf_frontmatter_meta(raw_md)
             if bound_repo_scope is not None and not _scope_matches(bound_repo_scope, repo_tags):
+                _log_mcp("read_topic", is_error=True, acl_denied=True)
                 return _jsonrpc_result(
                     req_id,
                     {
@@ -323,6 +348,7 @@ def handle_mcp_request(
                 f"<!-- munin: topic={topic_arg.strip()} updated_at={updated_at} claims={claim_count} | "
                 "HISTORICAL SUMMARY: verify against current code/DB before acting -->\n"
             )
+            _log_mcp("read_topic")
             return _jsonrpc_result(
                 req_id,
                 {
@@ -397,6 +423,8 @@ def handle_mcp_request(
             except sqlite3.Error:
                 return _jsonrpc_error(req_id, -32603, "internal storage error")
 
+            stale_cnt = sum(1 for h in resp.hits if h.stale_code_warning)
+            _log_mcp("recall", hit_count=len(resp.hits), stale_warnings=stale_cnt)
             body = json.dumps(dataclasses.asdict(resp), ensure_ascii=True)
             return _jsonrpc_result(
                 req_id,
@@ -412,6 +440,7 @@ def handle_mcp_request(
                 )
             effective_scope = bound_repo_scope if bound_repo_scope is not None else scope
             if bound_repo_scope is not None and scope != bound_repo_scope:
+                _log_mcp("inspect_raw", is_error=True, acl_denied=True)
                 return _jsonrpc_result(
                     req_id,
                     {"content": [{"type": "text", "text": "repo_scope ACL denied"}], "isError": True},
@@ -447,6 +476,7 @@ def handle_mcp_request(
             except sqlite3.Error:
                 return _jsonrpc_error(req_id, -32603, "internal storage error")
 
+            _log_mcp("inspect_raw")
             body = json.dumps(dataclasses.asdict(ins), ensure_ascii=True)
             return _jsonrpc_result(
                 req_id,

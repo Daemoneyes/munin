@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import dataclasses
 import re
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -16,6 +17,7 @@ from munin.config import LLMEndpointConfig
 from munin.contracts import MuninRuntimeProtocol, RecallHit, RecallRequest
 from munin.llm_client import LLMClientError, chat_json, systemone_choice
 from munin.security import pre_redact
+from munin.store import SqliteMuninRuntime
 from munin.topics import load_topic_registry
 
 _TRIVIAL_PROMPTS: frozenset[str] = frozenset(
@@ -303,10 +305,28 @@ def run_turn_probe(
 ) -> ProbeResult:
     """Run fast local FTS5 probe + optional `[decision]` gatekeeper; emit pointer-only card."""
     _ = canonical_repo_root  # Reserved for future OKF topic-index direct boost
-    if _is_trivial_prompt(prompt):
-        return ProbeResult(False, "trivial_prompt", None, None, "", 0)
-
+    t0 = time.monotonic()
     norm_scope = normalize_repo_scope(repo_scope)
+
+    def _finish(res: ProbeResult) -> ProbeResult:
+        if isinstance(runtime, SqliteMuninRuntime):
+            runtime.record_telemetry(
+                "probe",
+                {
+                    "inject": res.inject,
+                    "reason": res.reason,
+                    "decision_label": res.decision_label,
+                    "decision_confidence": res.decision_confidence,
+                    "candidate_count": res.candidate_count,
+                    "latency_ms": round((time.monotonic() - t0) * 1000.0, 1),
+                },
+                repo_scope=norm_scope,
+            )
+        return res
+
+    if _is_trivial_prompt(prompt):
+        return _finish(ProbeResult(False, "trivial_prompt", None, None, "", 0))
+
     resp = runtime.recall(
         RecallRequest(
             queries=(prompt[:400],),
@@ -315,7 +335,7 @@ def run_turn_probe(
         )
     )
     if not resp.hits:
-        return ProbeResult(False, "no_fts_hits", None, None, "", 0)
+        return _finish(ProbeResult(False, "no_fts_hits", None, None, "", 0))
 
     # recall() returns hits chronologically; sort by relevance rank before selecting top pointers!
     by_relevance = tuple(sorted(resp.hits, key=lambda h: h.rank if h.rank > 0 else 9999))
@@ -338,19 +358,23 @@ def run_turn_probe(
             # Fail-open fallback: require >=2 distinct matched terms to inject without decision LLM.
             best_overlap = max(len(_matched_keywords(prompt, h.snippet)) for h in top_hits)
             if best_overlap < 2:
-                return ProbeResult(False, "decision_timeout_low_overlap", None, None, "", len(top_hits))
+                return _finish(
+                    ProbeResult(False, "decision_timeout_low_overlap", None, None, "", len(top_hits))
+                )
             card = _format_pointer_card(prompt, top_hits, max_pointers=max_pointers)
-            return ProbeResult(bool(card), "decision_timeout_fallback", None, None, card, len(top_hits))
+            return _finish(
+                ProbeResult(bool(card), "decision_timeout_fallback", None, None, card, len(top_hits))
+            )
 
         if choice != "INJECT" or conf < min_confidence:
-            return ProbeResult(False, "blocked_by_decision", choice, conf, "", len(top_hits))
+            return _finish(ProbeResult(False, "blocked_by_decision", choice, conf, "", len(top_hits)))
 
         card = _format_pointer_card(prompt, top_hits, max_pointers=max_pointers)
-        return ProbeResult(bool(card), "approved_by_decision", choice, conf, card, len(top_hits))
+        return _finish(ProbeResult(bool(card), "approved_by_decision", choice, conf, card, len(top_hits)))
 
     # No [decision] configured: deterministic lexical overlap threshold (>=2 distinct terms).
     best_overlap = max(len(_matched_keywords(prompt, h.snippet)) for h in top_hits)
     if best_overlap < 2:
-        return ProbeResult(False, "low_lexical_overlap", None, None, "", len(top_hits))
+        return _finish(ProbeResult(False, "low_lexical_overlap", None, None, "", len(top_hits)))
     card = _format_pointer_card(prompt, top_hits, max_pointers=max_pointers)
-    return ProbeResult(bool(card), "local_fts_threshold", None, None, card, len(top_hits))
+    return _finish(ProbeResult(bool(card), "local_fts_threshold", None, None, card, len(top_hits)))
