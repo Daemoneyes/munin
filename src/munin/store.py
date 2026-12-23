@@ -1396,3 +1396,152 @@ class SqliteMuninRuntime:
             duplicate_extractions=duplicates,
             quarantined_chunks=tuple(quarantined),
         )
+
+    def record_telemetry(
+        self,
+        event_type: str,
+        payload: dict[str, Any],
+        *,
+        repo_scope: str | None = None,
+        session_id: str | None = None,
+    ) -> None:
+        """Best-effort, fail-open metadata telemetry (never stores raw prompts or secrets)."""
+        try:
+            self._conn.execute(
+                """
+                INSERT INTO telemetry_events (ts, event_type, repo_scope, session_id, payload_json)
+                VALUES (?, ?, ?, ?, ?);
+                """,
+                (
+                    datetime.now(UTC).isoformat(),
+                    event_type,
+                    repo_scope,
+                    session_id,
+                    json.dumps(payload, ensure_ascii=False),
+                ),
+            )
+            self._conn.commit()
+        except sqlite3.Error:
+            return
+
+    def summarize_telemetry(self, *, days: int = 7) -> dict[str, Any]:
+        """Aggregate probe funnel, MCP adoption, and ingest health over the last `days` days."""
+        from datetime import timedelta
+
+        cutoff = (datetime.now(UTC) - timedelta(days=max(1, days))).isoformat()
+        rows = self._conn.execute(
+            "SELECT event_type, payload_json FROM telemetry_events WHERE ts >= ? ORDER BY id ASC;",
+            (cutoff,),
+        ).fetchall()
+
+        def _pct(vals: list[float], p: float) -> float:
+            if not vals:
+                return 0.0
+            s = sorted(vals)
+            idx = min(len(s) - 1, max(0, round((len(s) - 1) * p)))
+            return round(s[idx], 1)
+
+        p_total = p_trivial = p_no_fts = p_injected = p_approved = p_dropped = p_timeout = 0
+        p_lat: list[float] = []
+
+        m_total = m_recalls = m_recall_zero = m_stale_hits = m_acl_denied = 0
+        m_by_tool: dict[str, int] = {}
+        m_lat: list[float] = []
+
+        i_runs = i_single = i_scanned = i_ingested = i_failed = 0
+        i_lat: list[float] = []
+
+        for row in rows:
+            etype = str(row["event_type"])
+            try:
+                pl = json.loads(str(row["payload_json"]))
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(pl, dict):
+                continue
+            lat = pl.get("latency_ms")
+            lat_f = float(lat) if isinstance(lat, int | float) else None
+
+            if etype == "probe":
+                p_total += 1
+                if lat_f is not None:
+                    p_lat.append(lat_f)
+                reason = str(pl.get("reason", ""))
+                if reason == "trivial_prompt":
+                    p_trivial += 1
+                elif reason == "no_fts_hits":
+                    p_no_fts += 1
+                elif reason == "approved_by_decision":
+                    p_approved += 1
+                elif reason == "blocked_by_decision":
+                    p_dropped += 1
+                elif reason.startswith("decision_timeout"):
+                    p_timeout += 1
+                if pl.get("inject") is True:
+                    p_injected += 1
+
+            elif etype == "mcp_call":
+                m_total += 1
+                if lat_f is not None:
+                    m_lat.append(lat_f)
+                tool = str(pl.get("tool", "unknown"))
+                m_by_tool[tool] = m_by_tool.get(tool, 0) + 1
+                if pl.get("acl_denied") is True:
+                    m_acl_denied += 1
+                if tool == "recall":
+                    m_recalls += 1
+                    hc = pl.get("hit_count", 0)
+                    if isinstance(hc, int) and hc == 0:
+                        m_recall_zero += 1
+                    sw = pl.get("stale_warnings", 0)
+                    if isinstance(sw, int):
+                        m_stale_hits += sw
+
+            elif etype == "ingest_omp":
+                i_runs += 1
+                if lat_f is not None:
+                    i_lat.append(lat_f)
+                if pl.get("single_file") is True:
+                    i_single += 1
+                i_scanned += int(pl.get("sessions_scanned", 0) or 0)
+                i_ingested += int(pl.get("events_ingested", 0) or 0)
+                i_failed += int(pl.get("failed_files", 0) or 0)
+
+        non_trivial = max(0, p_total - p_trivial)
+        fts_hits = max(0, non_trivial - p_no_fts)
+        return {
+            "window_days": max(1, days),
+            "probe": {
+                "total": p_total,
+                "trivial_skipped": p_trivial,
+                "non_trivial": non_trivial,
+                "fts_hits": fts_hits,
+                "fts_hit_rate": round(fts_hits / non_trivial, 4) if non_trivial else 0.0,
+                "injected": p_injected,
+                "inject_rate": round(p_injected / non_trivial, 4) if non_trivial else 0.0,
+                "decision_approved": p_approved,
+                "decision_dropped": p_dropped,
+                "decision_timeout": p_timeout,
+                "p50_ms": _pct(p_lat, 0.50),
+                "p95_ms": _pct(p_lat, 0.95),
+            },
+            "mcp": {
+                "total_calls": m_total,
+                "by_tool": dict(sorted(m_by_tool.items())),
+                "recall_calls": m_recalls,
+                "recall_zero_hit_rate": round(m_recall_zero / m_recalls, 4) if m_recalls else 0.0,
+                "stale_warning_hits": m_stale_hits,
+                "acl_denied": m_acl_denied,
+                "p50_ms": _pct(m_lat, 0.50),
+                "p95_ms": _pct(m_lat, 0.95),
+            },
+            "ingest": {
+                "runs": i_runs,
+                "single_file_runs": i_single,
+                "sessions_scanned": i_scanned,
+                "events_ingested": i_ingested,
+                "failed_files": i_failed,
+                "p50_ms": _pct(i_lat, 0.50),
+                "p95_ms": _pct(i_lat, 0.95),
+            },
+        }
