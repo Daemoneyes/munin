@@ -165,3 +165,41 @@ def test_mcp_progressive_read_topic_compact_ai_ref_and_traversal_block(tmp_path:
     # id=4: traversal blocked
     assert resps[3]["result"]["isError"] is True
     assert "TOP SECRET" not in resps[3]["result"]["content"][0]["text"]
+
+
+def test_mcp_accepts_explicit_null_for_optional_arguments(tmp_path: Path) -> None:
+    """Models using strict tool schemas frequently emit explicit JSON null for optional fields."""
+    rt = create_runtime(tmp_path / "state")
+    ev = build_synthetic_omp_events()[0]
+    rt.ingest_event(ev)
+    try:
+        req = {
+            "jsonrpc": "2.0",
+            "id": 99,
+            "method": "tools/call",
+            "params": {
+                "name": "recall",
+                "arguments": {
+                    "queries": ["istio-ingressgateway"],
+                    "repo_scope": None,
+                    "session_id": None,
+                    "current_session_id": None,
+                    "time_from": None,
+                    "time_to": None,
+                    "exclude_sessions": None,
+                    "cursor": None,
+                    "max_tokens": None,
+                    "include_superseded": None,
+                },
+            },
+        }
+        in_buf = io.StringIO(json.dumps(req) + "\n")
+        out_buf = io.StringIO()
+        assert serve_stdio(rt, in_stream=in_buf, out_stream=out_buf) == 0
+        resp = json.loads(out_buf.getvalue().strip())
+        assert "result" in resp
+        assert resp["result"]["isError"] is False
+        payload = json.loads(resp["result"]["content"][0]["text"])
+        assert any(h["event_id"] == ev.event_id for h in payload["hits"])
+    finally:
+        rt.close()

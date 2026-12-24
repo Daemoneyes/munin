@@ -216,6 +216,7 @@ query_prefix = "task: search result | query: "
 doc_prefix = "title: none | text: "
 query_timeout_seconds = 1.5
 batch_size = 32
+min_similarity = 0.71                         # 针对 EmbeddingGemma 2 (512d) 实测校准；更换模型时请按余弦底噪调整
 ```
 
 ### Windows / Linux（无独立显卡 CPU 机器同样可用 — Ollama / `llama.cpp`）

@@ -214,6 +214,7 @@ query_prefix = "task: search result | query: "
 doc_prefix = "title: none | text: "
 query_timeout_seconds = 1.5
 batch_size = 32
+min_similarity = 0.71                         # calibrated for EmbeddingGemma 2 (512d); tune per model
 ```
 
 ### Windows / Linux (CPU-Only or GPU — Ollama / `llama.cpp`)

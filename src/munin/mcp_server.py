@@ -167,7 +167,7 @@ def _parse_bounded_int(
     lo: int,
     hi: int,
 ) -> int:
-    if key not in args:
+    if key not in args or args[key] is None:
         return default
     val = args[key]
     if isinstance(val, bool) or not isinstance(val, int):
@@ -187,7 +187,7 @@ def _parse_optional_str(args: dict[str, Any], key: str) -> str | None:
 
 
 def _parse_bool(args: dict[str, Any], key: str, *, default: bool = False) -> bool:
-    if key not in args:
+    if key not in args or args[key] is None:
         return default
     val = args[key]
     if not isinstance(val, bool):
@@ -376,7 +376,8 @@ def handle_mcp_request(
                     -32602,
                     f"queries must be 1..{_MAX_QUERIES} strings (or [] when time_from/time_to/session_id is provided)",
                 )
-            excl = args.get("exclude_sessions", [])
+            excl_raw = args.get("exclude_sessions")
+            excl = [] if excl_raw is None else excl_raw
             if (
                 not isinstance(excl, list)
                 or len(excl) > _MAX_EXCLUDE_SESSIONS
