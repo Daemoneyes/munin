@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import importlib
 import json
 import math
 import struct
@@ -21,8 +22,9 @@ from munin.security import pre_redact
 if TYPE_CHECKING:
     from munin.store import SqliteMuninRuntime
 
+_np: Any
 try:
-    import numpy as _np  # type: ignore[import-not-found]
+    _np = importlib.import_module("numpy")
 except ImportError:  # pragma: no cover - optional extra
     _np = None
 

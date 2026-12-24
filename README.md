@@ -190,17 +190,16 @@ uv pip install -e ".[vec]"
 
 ### macOS (Apple Silicon — Native MLX, Recommended)
 
-Serve `EmbeddingGemma` natively on Apple Silicon via MLX (OpenAI-compatible `/v1/embeddings`):
+Serve **EmbeddingGemma 2** (`8,192`-token window, BF16 `1.52 GB` full fidelity) natively on Apple Silicon via **Rapid-MLX** (OpenAI-compatible `/v1/embeddings`):
 
 ```bash
-# Option A: mlx-openai-server (one-liner via uvx)
-uvx mlx-openai-server launch \
-  --model-path mlx-community/embeddinggemma-300m-bf16 \
-  --model-type embeddings \
+# Option A: Rapid-MLX (native Apple Silicon MLX, one-liner via uvx)
+uvx --python 3.12 rapid-mlx serve \
+  --embedding-model embeddinggemma-2-bf16 \
   --host 127.0.0.1 --port 11435
 
 # Option B: Ollama on macOS
-ollama pull embeddinggemma
+ollama pull embeddinggemma-2
 ```
 
 Add `[embedding]` to `<canonical_repo>/config.toml` (or `~/.config/munin/config.toml`):
@@ -208,9 +207,9 @@ Add `[embedding]` to `<canonical_repo>/config.toml` (or `~/.config/munin/config.
 ```toml
 [embedding]
 enabled = true
-base_url = "http://127.0.0.1:11435/v1"          # or http://127.0.0.1:11434/v1 for Ollama
-model = "mlx-community/embeddinggemma-300m-bf16" # or "embeddinggemma" for Ollama
-dimensions = 512                                 # MRL truncation + L2 re-normalization
+base_url = "http://127.0.0.1:11435/v1"       # or http://127.0.0.1:11434/v1 for Ollama
+model = "mlx-community/embeddinggemma-2-bf16" # or "embeddinggemma-2" for Ollama
+dimensions = 512                              # MRL truncation + L2 re-normalization
 query_prefix = "task: search result | query: "
 doc_prefix = "title: none | text: "
 query_timeout_seconds = 1.5
@@ -223,18 +222,18 @@ Runs comfortably on CPU-only workstations (e.g., 12th-gen Intel i7, 32 GB RAM, n
 
 ```powershell
 # Option A: Ollama (Windows PowerShell / Linux)
-ollama pull embeddinggemma
+ollama pull embeddinggemma-2
 # Ollama exposes http://127.0.0.1:11434/v1/embeddings automatically
 
 # Option B: llama.cpp server (Q8_0 GGUF recommended on CPU-only x86_64)
-llama-server -m embeddinggemma-q8_0.gguf --embeddings --host 127.0.0.1 --port 11435 -t 8
+llama-server -m embeddinggemma-2-q8_0.gguf --embeddings --host 127.0.0.1 --port 11435 -t 8
 ```
 
 ```toml
 [embedding]
 enabled = true
 base_url = "http://127.0.0.1:11434/v1"   # Ollama default (or :11435/v1 for llama-server)
-model = "embeddinggemma"
+model = "embeddinggemma-2"
 dimensions = 512
 query_prefix = "task: search result | query: "
 doc_prefix = "title: none | text: "
