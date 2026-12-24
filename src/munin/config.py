@@ -68,7 +68,7 @@ class EmbeddingConfig:
 
     enabled: bool = False
     base_url: str = "http://127.0.0.1:11435/v1"
-    model: str = "mlx-community/embeddinggemma-300m-bf16"
+    model: str = "mlx-community/embeddinggemma-2-bf16"
     dimensions: int = 512
     query_prefix: str = "task: search result | query: "
     doc_prefix: str = "title: none | text: "
@@ -142,7 +142,7 @@ def _parse_embedding(raw: object) -> EmbeddingConfig:
     return EmbeddingConfig(
         enabled=bool(raw.get("enabled", False)),
         base_url=str(raw.get("base_url", "http://127.0.0.1:11435/v1")).strip().rstrip("/"),
-        model=str(raw.get("model", "mlx-community/embeddinggemma-300m-bf16")).strip(),
+        model=str(raw.get("model", "mlx-community/embeddinggemma-2-bf16")).strip(),
         dimensions=int(raw.get("dimensions", 512)),
         query_prefix=str(raw.get("query_prefix", "task: search result | query: ")),
         doc_prefix=str(raw.get("doc_prefix", "title: none | text: ")),

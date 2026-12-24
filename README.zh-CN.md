@@ -192,17 +192,16 @@ uv pip install -e ".[vec]"
 
 ### macOS（Apple Silicon — 原生 MLX，推荐）
 
-在 Apple Silicon 上使用原生 MLX 拉起 `EmbeddingGemma`（提供标准 OpenAI `/v1/embeddings` 接口）：
+在 Apple Silicon 上使用 **Rapid-MLX** 原生运行 **EmbeddingGemma 2**（8,192 token 窗口、BF16 满血 `1.52 GB`，提供标准 OpenAI `/v1/embeddings` 接口）：
 
 ```bash
-# 方式 A：原生 MLX（通过 uvx 一行拉起）
-uvx mlx-openai-server launch \
-  --model-path mlx-community/embeddinggemma-300m-bf16 \
-  --model-type embeddings \
+# 方式 A：Rapid-MLX（原生 Apple Silicon MLX，uvx 一行拉起）
+uvx --python 3.12 rapid-mlx serve \
+  --embedding-model embeddinggemma-2-bf16 \
   --host 127.0.0.1 --port 11435
 
 # 方式 B：Ollama
-ollama pull embeddinggemma
+ollama pull embeddinggemma-2
 ```
 
 在 `<canonical_repo>/config.toml`（或 `~/.config/munin/config.toml`）中加入：
@@ -210,9 +209,9 @@ ollama pull embeddinggemma
 ```toml
 [embedding]
 enabled = true
-base_url = "http://127.0.0.1:11435/v1"          # Ollama 请改为 http://127.0.0.1:11434/v1
-model = "mlx-community/embeddinggemma-300m-bf16" # Ollama 请改为 "embeddinggemma"
-dimensions = 512                                 # MRL 截断至 512 维 + L2 归一化
+base_url = "http://127.0.0.1:11435/v1"       # Ollama 请改为 http://127.0.0.1:11434/v1
+model = "mlx-community/embeddinggemma-2-bf16" # Ollama 请改为 "embeddinggemma-2"
+dimensions = 512                              # MRL 截断至 512 维 + L2 归一化
 query_prefix = "task: search result | query: "
 doc_prefix = "title: none | text: "
 query_timeout_seconds = 1.5
@@ -225,18 +224,18 @@ batch_size = 32
 
 ```powershell
 # 方式 A：Ollama（Windows PowerShell / Linux，开箱即用）
-ollama pull embeddinggemma
+ollama pull embeddinggemma-2
 # 默认自动监听 http://127.0.0.1:11434/v1/embeddings
 
 # 方式 B：llama.cpp（x86_64 纯 CPU 推荐 Q8_0 量化 GGUF）
-llama-server -m embeddinggemma-q8_0.gguf --embeddings --host 127.0.0.1 --port 11435 -t 8
+llama-server -m embeddinggemma-2-q8_0.gguf --embeddings --host 127.0.0.1 --port 11435 -t 8
 ```
 
 ```toml
 [embedding]
 enabled = true
 base_url = "http://127.0.0.1:11434/v1"   # Ollama 默认端口（llama-server 改为 11435）
-model = "embeddinggemma"
+model = "embeddinggemma-2"
 dimensions = 512
 query_prefix = "task: search result | query: "
 doc_prefix = "title: none | text: "
