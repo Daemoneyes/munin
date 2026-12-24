@@ -116,7 +116,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     mcp_parser = subparsers.add_parser(
         "mcp",
-        help="Start read-only stdio MCP server exposing strictly 3 tools (read_topic, recall, inspect_raw).",
+        help="Start read-only stdio MCP server exposing strictly 2 tools (recall, inspect_raw).",
     )
     mcp_parser.add_argument("--data-dir", type=Path, default=None)
     mcp_parser.add_argument(

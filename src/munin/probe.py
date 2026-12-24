@@ -350,7 +350,7 @@ def _format_pointer_card(
 ) -> str:
     lines = [
         "[Munin Turn Pointers — leads only, NOT verified live truth]",
-        "Relevant local history detected (call munin_recall / munin_read_topic / munin_inspect_raw for details; verify against live code/DB):",
+        "Relevant local history detected (call munin_recall / munin_inspect_raw for details; verify against live code/DB):",
     ]
     seen_keys: set[str] = set()
     added = 0

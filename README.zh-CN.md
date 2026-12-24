@@ -150,10 +150,9 @@ uv run munin sleep \
 
 Munin 通过**两层极薄的机制**与 **OMP** 衔接（底层 `munin mcp` / `munin l0-index` / `munin probe` 100% 跨工具通用，未来可直接接入 OpenCode、VS Code / Copilot、Claude Code 共享同一份本地记忆库）：
 
-1. **只读 MCP（`~/.omp/agent/mcp.json`）**：严格暴露 3 个工具：`read_topic`（无参看 L0 目录 / 带参看紧凑 L1 AI Reference）、`recall`（L1）、`inspect_raw`（L2）。多轮迭代查案完全由宿主 Agent 自己执行，读时附带时间戳与“以现网代码为准”的核验提示。
-2. **薄 OMP Extension（`~/.omp/agent/extensions/munin-connector/index.ts`）**：严守“只塞路标、不塞正文结论”：
-   - **新会话开场**：调 `munin l0-index` 注入 ≤200 token 的当前仓库 L0 主题目录；
-   - **每轮用户输入前（`before_agent_start`）**：通过 `stdin`（绝不走 `argv`）把 `{prompt, repo_scope}` 传给 `munin probe`，先跑 `<5ms` 本地 FTS5 预筛，再经 `config.toml` 里的 `[decision]` 分类器把关（默认超时 `1.5s`，适配跨洲内网服务），**仅在判 `INJECT` 时注入 ≤120 token 路标指针**（主题/日期/`event_id`），无关问题 0 token 静默；
+1. **只读 MCP（`~/.omp/agent/mcp.json`）**：严格暴露 **2 个无损证据工具**：`recall`（排序原文命中 + `session_leads` + 时间范围浏览，默认 `8000` tokens / `8000` 字符可在 `[recall]` 配置）与 `inspect_raw`（完整原话上下文）。夜间 `okf/*.md` 保持为纯粹的人读 Obsidian Wiki，不作为默认 Agent 捷径以防有损摘要诱导过早停搜。
+2. **薄 OMP Extension（`~/.omp/agent/extensions/munin-connector/index.ts`）**：严守无损优先与“只塞路标、不塞结论”（不注入 Turn-1 L0 Wiki 卡片）：
+   - **每轮用户输入前（`before_agent_start`）**：通过 `stdin`（绝不走 `argv`）把 `{prompt, repo_scope}` 传给 `munin probe`，跑本地 FTS5（及可选 `[embedding]`）预筛 + `config.toml` 里的 `[decision]` 分类器把关（默认超时 `1.5s`），**仅在判 `INJECT` 时注入 ≤120 token 路标指针**（日期/`event_id`），无关问题 0 token 静默；
    - **每轮结束 / 退出时（`agent_end`、`session_shutdown`）**：后台异步执行单文件 `munin ingest-omp --session-file <path>`（零 LLM、`flock` 串行保护），上午聊完的内容下午立刻可查。
 
 ### 各配置文件如何衔接

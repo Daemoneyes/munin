@@ -68,7 +68,7 @@ def test_telemetry_records_probe_mcp_ingest_without_prompt_text(tmp_path: Path) 
         with patch("munin.probe.systemone_choice", side_effect=LLMClientError("timeout")):
             run_turn_probe(rt, prompt=secret_prompt, repo_scope="/workspace/demo", decision_endpoint=ep)
 
-        # 3. MCP calls: recall hit, recall zero-hit, read_topic ACL denied
+        # 3. MCP calls: recall hit, recall zero-hit, inspect_raw ACL denied
         handle_mcp_request(
             rt,
             {
@@ -97,7 +97,10 @@ def test_telemetry_records_probe_mcp_ingest_without_prompt_text(tmp_path: Path) 
                 "jsonrpc": "2.0",
                 "id": 3,
                 "method": "tools/call",
-                "params": {"name": "read_topic", "arguments": {"topic": "demo"}},
+                "params": {
+                    "name": "inspect_raw",
+                    "arguments": {"event_id": "sha256:aaa", "allowed_repo_scope": "workspace/demo"},
+                },
             },
             bound_repo_scope="workspace/other",
             bound_canonical_repo=canon,

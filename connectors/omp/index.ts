@@ -1,12 +1,11 @@
 /**
  * Munin × OMP Thin Connector Extension
  *
- * Responsibilities (strictly pointer-only, zero concrete fact injection):
- * 1. Session start / post-compaction: inject <=200-token L0 topic directory (`munin l0-index`).
- * 2. Every user turn (`before_agent_start`): pipe `{prompt, repo_scope}` via stdin to
- *    `munin probe` (local FTS5 + `[decision]` gatekeeper, configurable timeout default 1.5s);
+ * Responsibilities (strictly raw-first & pointer-only, zero concrete fact / L0 wiki injection):
+ * 1. Every user turn (`before_agent_start`): pipe `{prompt, repo_scope}` via stdin to
+ *    `munin probe` (local FTS5/Vec + `[decision]` gatekeeper, configurable timeout default 1.5s);
  *    inject <=120-token navigation pointers ONLY when approved, else 0 tokens.
- * 3. `agent_end` (60s trailing-edge debounce) & `session_shutdown`: async single-file
+ * 2. `agent_end` (60s trailing-edge debounce) & `session_shutdown`: async single-file
  *    `munin ingest-omp --session-file <path>` (zero LLM, serialized via flock).
  *
  * Install via user auto-discovery ONLY:
@@ -131,7 +130,6 @@ function findLatestMainSessionFile(sessionsRoot: string): string | null {
 }
 
 export default function (pi: ExtensionAPI): void {
-	let l0SentForSession: string | null = null;
 	let lastIngestAt = 0;
 	let pendingTimer: NodeJS.Timeout | undefined;
 
@@ -160,21 +158,9 @@ export default function (pi: ExtensionAPI): void {
 
 	pi.on("before_agent_start", async (event, ctx) => {
 		const repoScope = normalizeRepoScope(ctx?.cwd);
-		const sessionKey = ctx?.sessionId || repoScope;
 		const blocks: string[] = [];
 
-		// 1. Session-start L0 directory card (once per session, <=200 tokens, pointers only)
-		if (l0SentForSession !== sessionKey && existsSync(CANONICAL_REPO)) {
-			l0SentForSession = sessionKey;
-			const l0 = await runMunin(
-				["l0-index", "--canonical-repo", CANONICAL_REPO, "--repo-scope", repoScope],
-				null,
-				2000,
-			);
-			if (l0) blocks.push(l0);
-		}
-
-		// 2. Per-turn FTS5 + [decision] pointer probe (stdin JSON, never argv)
+		// Per-turn FTS5/Vec + [decision] pointer probe (stdin JSON, never argv)
 		const prompt = String(event?.prompt ?? event?.userPrompt ?? event?.input ?? "").trim();
 		if (prompt.length >= 8) {
 			const probeTimeoutMs = Math.max(1500, Math.round(Number(DECISION_TIMEOUT) * 1000) + 1200);
