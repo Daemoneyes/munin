@@ -146,7 +146,8 @@ class RecallRequest:
     time_to: str | None = None
     exclude_sessions: tuple[str, ...] = ()
     cursor: str | None = None
-    max_tokens: int = 1800
+    max_tokens: int = 8000
+    max_snippet_chars: int | None = None
     include_superseded: bool = False
 
 

@@ -317,6 +317,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             cfg = load_config(canonical_repo_root=args.canonical_repo)
             if isinstance(rt, SqliteMuninRuntime):
                 rt.set_embedding_config(cfg.embedding)
+                rt.set_recall_config(cfg.recall)
             return serve_stdio(
                 rt,
                 bound_repo_scope=args.repo_scope,

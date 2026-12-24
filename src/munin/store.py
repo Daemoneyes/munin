@@ -11,7 +11,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Self, cast
 
-from munin.config import EmbeddingConfig
+from munin.config import EmbeddingConfig, RecallConfig
 from munin.contracts import (
     TRUST_RANK,
     ClaimSourceLink,
@@ -394,11 +394,13 @@ class SqliteMuninRuntime:
         data_dir: Path | None = None,
         *,
         embedding_config: EmbeddingConfig | None = None,
+        recall_config: RecallConfig | None = None,
     ) -> None:
         self._data_dir = (data_dir or (Path.home() / ".munin")).resolve()
         self._data_dir.mkdir(parents=True, exist_ok=True)
         self._data_dir.chmod(0o700)
         self._embedding_config = embedding_config or EmbeddingConfig()
+        self._recall_config = recall_config or RecallConfig()
         self._db_path = self._data_dir / "munin.db"
         self._conn = sqlite3.connect(str(self._db_path))
         self._finalizer = weakref.finalize(self, self._conn.close)
@@ -413,6 +415,10 @@ class SqliteMuninRuntime:
     def set_embedding_config(self, cfg: EmbeddingConfig) -> None:
         """Attach or update optional local embedding configuration on this runtime."""
         self._embedding_config = cfg
+
+    def set_recall_config(self, cfg: RecallConfig) -> None:
+        """Attach or update configurable recall token/snippet budgets on this runtime."""
+        self._recall_config = cfg
 
     def close(self) -> None:
         if self._finalizer.alive:
@@ -1421,7 +1427,12 @@ class SqliteMuninRuntime:
             if status == "deprecated" and not req.include_superseded:
                 snippet = f"[Superseded by {sup_by or 'newer claim'}: {reason or 'deprecated'}]"
             else:
-                per_hit_chars = max(320, min(1000, req.max_tokens * 2))
+                cfg_cap = (
+                    req.max_snippet_chars
+                    if req.max_snippet_chars is not None
+                    else self._recall_config.max_snippet_chars
+                )
+                per_hit_chars = max(320, min(cfg_cap, req.max_tokens * 3))
                 snippet = _extract_centered_snippet(
                     raw_text, all_query_tokens, max_chars=per_hit_chars
                 )

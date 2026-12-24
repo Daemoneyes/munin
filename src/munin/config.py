@@ -118,6 +118,20 @@ class EmbeddingConfig:
 
 
 @dataclass(frozen=True, slots=True)
+class RecallConfig:
+    """Configurable recall token and per-hit snippet budgets (no hardcoded magic truncation)."""
+
+    default_max_tokens: int = 8000
+    max_snippet_chars: int = 8000
+
+    def __post_init__(self) -> None:
+        if self.default_max_tokens < 64:
+            raise ValueError("recall default_max_tokens must be >= 64")
+        if self.max_snippet_chars < 256:
+            raise ValueError("recall max_snippet_chars must be >= 256")
+
+
+@dataclass(frozen=True, slots=True)
 class MuninConfig:
     """Top-level Munin runtime configuration loaded from `config.toml`."""
 
@@ -125,6 +139,7 @@ class MuninConfig:
     decision: LLMEndpointConfig = LLMEndpointConfig()
     writer: LLMEndpointConfig = LLMEndpointConfig()
     embedding: EmbeddingConfig = EmbeddingConfig()
+    recall: RecallConfig = RecallConfig()
 
     def effective_writer(self) -> LLMEndpointConfig:
         """Return explicit `[writer]` if enabled, else fall back to `[distiller]`."""
@@ -132,6 +147,17 @@ class MuninConfig:
 
 
 DEFAULT_CONFIG = MuninConfig()
+
+
+def _parse_recall(raw: object) -> RecallConfig:
+    if raw is None:
+        return RecallConfig()
+    if not isinstance(raw, dict):
+        raise TypeError("Recall config section must be a TOML table")
+    return RecallConfig(
+        default_max_tokens=int(raw.get("default_max_tokens", 8000)),
+        max_snippet_chars=int(raw.get("max_snippet_chars", 8000)),
+    )
 
 
 def _parse_embedding(raw: object) -> EmbeddingConfig:
@@ -204,5 +230,6 @@ def load_config(
                 decision=_parse_endpoint(data.get("decision"), default_max_tokens=64),
                 writer=_parse_endpoint(data.get("writer"), default_max_tokens=512),
                 embedding=_parse_embedding(data.get("embedding")),
+                recall=_parse_recall(data.get("recall")),
             )
     return DEFAULT_CONFIG
