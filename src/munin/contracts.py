@@ -109,9 +109,37 @@ class ClaimSourceLink:
 
 
 @dataclass(frozen=True)
+class SessionSummary:
+    """Scoped coarse session summary keyed by (session_id, repo_scope)."""
+
+    session_id: str
+    repo_scope: str
+    started_at: str
+    ended_at: str
+    num_events: int
+    summary: str
+    source_event_ids: tuple[str, ...] = ()
+    source_hash: str = ""
+
+
+@dataclass(frozen=True)
+class SessionLead:
+    """Coarse session-level lead returned alongside event hits in RecallResponse."""
+
+    session_id: str
+    repo_scope: str
+    started_at: str
+    ended_at: str
+    num_events: int
+    summary: str
+    rank: int = 0
+
+
+@dataclass(frozen=True)
 class RecallRequest:
     queries: tuple[str, ...]
     repo_scope: str | None = None
+    session_id: str | None = None
     current_session_id: str | None = None
     worktree_root: Path | None = None
     time_from: str | None = None
@@ -143,6 +171,7 @@ class RecallHit:
 class RecallResponse:
     untrusted_data_banner: str
     hits: tuple[RecallHit, ...]
+    session_leads: tuple[SessionLead, ...] = ()
     has_more: bool = False
     next_cursor: str | None = None
     empty_reason: str | None = None

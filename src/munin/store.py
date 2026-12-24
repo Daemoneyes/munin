@@ -23,6 +23,8 @@ from munin.contracts import (
     RecallHit,
     RecallRequest,
     RecallResponse,
+    SessionLead,
+    SessionSummary,
     Trust,
 )
 from munin.fts import (
@@ -146,6 +148,41 @@ CREATE TRIGGER IF NOT EXISTS skill_docs_au AFTER UPDATE ON skill_docs BEGIN
     VALUES ('delete', old.rowid, old.name, old.description, old.search_text);
     INSERT INTO skill_fts(rowid, name, description, search_text)
     VALUES (new.rowid, new.name, new.description, new.search_text);
+END;
+
+CREATE TABLE IF NOT EXISTS session_summaries (
+    session_id       TEXT NOT NULL,
+    repo_scope       TEXT NOT NULL,
+    started_at       TEXT NOT NULL,
+    ended_at         TEXT NOT NULL,
+    num_events       INTEGER NOT NULL,
+    summary          TEXT NOT NULL,
+    search_text      TEXT NOT NULL,
+    source_event_ids TEXT NOT NULL DEFAULT '[]',
+    source_hash      TEXT NOT NULL DEFAULT '',
+    updated_at       TEXT NOT NULL,
+    PRIMARY KEY (session_id, repo_scope)
+);
+CREATE INDEX IF NOT EXISTS idx_session_summaries_repo_end
+    ON session_summaries(repo_scope, ended_at DESC);
+CREATE VIRTUAL TABLE IF NOT EXISTS sessions_fts USING fts5(
+    summary, search_text,
+    content='session_summaries', content_rowid='rowid',
+    tokenize='unicode61'
+);
+CREATE TRIGGER IF NOT EXISTS session_summaries_ai AFTER INSERT ON session_summaries BEGIN
+    INSERT INTO sessions_fts(rowid, summary, search_text)
+    VALUES (new.rowid, new.summary, new.search_text);
+END;
+CREATE TRIGGER IF NOT EXISTS session_summaries_ad AFTER DELETE ON session_summaries BEGIN
+    INSERT INTO sessions_fts(sessions_fts, rowid, summary, search_text)
+    VALUES ('delete', old.rowid, old.summary, old.search_text);
+END;
+CREATE TRIGGER IF NOT EXISTS session_summaries_au AFTER UPDATE ON session_summaries BEGIN
+    INSERT INTO sessions_fts(sessions_fts, rowid, summary, search_text)
+    VALUES ('delete', old.rowid, old.summary, old.search_text);
+    INSERT INTO sessions_fts(rowid, summary, search_text)
+    VALUES (new.rowid, new.summary, new.search_text);
 END;
 
 CREATE TABLE IF NOT EXISTS telemetry_events (
@@ -766,6 +803,9 @@ class SqliteMuninRuntime:
         if req.repo_scope is not None:
             clauses.append(f"{alias}.repo_scope = ?")
             params.append(req.repo_scope)
+        if req.session_id is not None:
+            clauses.append(f"{alias}.session_id = ?")
+            params.append(req.session_id)
         if req.time_from is not None:
             clauses.append(f"{alias}.event_ts >= ?")
             params.append(_normalize_utc_ts(req.time_from, strict=True))
@@ -781,6 +821,166 @@ class SqliteMuninRuntime:
             params.extend(sorted(excluded))
         return " AND ".join(clauses), params
 
+    def _upsert_session_summary_in_tx(
+        self,
+        summary: SessionSummary,
+        tombstones: set[str],
+    ) -> bool:
+        if summary.session_id in tombstones:
+            return False
+        if any(eid in tombstones for eid in summary.source_event_ids):
+            return False
+        clean_summary = sanitize_utf8(pre_redact(summary.summary)).strip()
+        if not clean_summary:
+            return False
+        search_text = normalize_search_text(clean_summary)
+        if not search_text:
+            return False
+        norm_start = _normalize_utc_ts(summary.started_at)
+        norm_end = _normalize_utc_ts(summary.ended_at)
+        now_utc = datetime.now(UTC).isoformat()
+        self._conn.execute(
+            """
+            INSERT INTO session_summaries (
+                session_id, repo_scope, started_at, ended_at, num_events,
+                summary, search_text, source_event_ids, source_hash, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(session_id, repo_scope) DO UPDATE SET
+                started_at = excluded.started_at,
+                ended_at = excluded.ended_at,
+                num_events = excluded.num_events,
+                summary = excluded.summary,
+                search_text = excluded.search_text,
+                source_event_ids = excluded.source_event_ids,
+                source_hash = excluded.source_hash,
+                updated_at = excluded.updated_at;
+            """,
+            (
+                summary.session_id,
+                summary.repo_scope,
+                norm_start,
+                norm_end,
+                max(0, int(summary.num_events)),
+                clean_summary,
+                search_text,
+                json.dumps(list(summary.source_event_ids), ensure_ascii=False),
+                summary.source_hash,
+                now_utc,
+            ),
+        )
+        return True
+
+    def upsert_session_summary(
+        self,
+        summary: SessionSummary,
+        *,
+        persist_manifest: bool = True,
+    ) -> bool:
+        """Upsert a scoped session summary into SQLite + sessions_fts and optionally canonical manifest."""
+        tombstones = self.load_tombstones()
+        stored = self._upsert_session_summary_in_tx(summary, tombstones)
+        self._conn.commit()
+        if stored and persist_manifest:
+            clean_summary = sanitize_utf8(pre_redact(summary.summary)).strip()
+            record = json.dumps(
+                {
+                    "schema_version": "session_summary/v1",
+                    "session_id": summary.session_id,
+                    "repo_scope": summary.repo_scope,
+                    "started_at": _normalize_utc_ts(summary.started_at),
+                    "ended_at": _normalize_utc_ts(summary.ended_at),
+                    "num_events": max(0, int(summary.num_events)),
+                    "summary": clean_summary,
+                    "source_event_ids": list(summary.source_event_ids),
+                    "source_hash": summary.source_hash,
+                    "updated_at": datetime.now(UTC).isoformat(),
+                },
+                ensure_ascii=False,
+                sort_keys=True,
+            )
+            for path in self._manifest_paths("session_summaries.jsonl"):
+                _append_jsonl_durable(path, record)
+        return stored
+
+    def delete_session_summaries(self, session_id: str) -> None:
+        """Remove all scoped summaries for a pruned or revoked session."""
+        self._conn.execute(
+            "DELETE FROM session_summaries WHERE session_id = ?;",
+            (session_id,),
+        )
+        self._conn.commit()
+
+    def _recall_session_leads(
+        self,
+        req: RecallRequest,
+        *,
+        max_leads: int = 5,
+    ) -> tuple[SessionLead, ...]:
+        clauses: list[str] = ["1 = 1"]
+        params: list[Any] = []
+        if req.repo_scope is not None:
+            clauses.append("s.repo_scope = ?")
+            params.append(req.repo_scope)
+        if req.session_id is not None:
+            clauses.append("s.session_id = ?")
+            params.append(req.session_id)
+        if req.time_from is not None:
+            clauses.append("s.ended_at >= ?")
+            params.append(_normalize_utc_ts(req.time_from, strict=True))
+        if req.time_to is not None:
+            clauses.append("s.started_at <= ?")
+            params.append(_normalize_utc_ts(req.time_to, strict=True))
+        excluded = set(req.exclude_sessions)
+        if req.current_session_id:
+            excluded.add(req.current_session_id)
+        if excluded:
+            placeholders = ", ".join("?" for _ in excluded)
+            clauses.append(f"s.session_id NOT IN ({placeholders})")
+            params.extend(sorted(excluded))
+        where_sql = " AND ".join(clauses)
+
+        lead_scores: dict[tuple[str, str], float] = {}
+        lead_rows: dict[tuple[str, str], sqlite3.Row] = {}
+        for q in req.queries:
+            if not q.strip():
+                continue
+            for expr, weight in build_relaxed_fts_queries(q):
+                sql = (
+                    "SELECT s.session_id, s.repo_scope, s.started_at, s.ended_at, "  # noqa: S608
+                    "       s.num_events, s.summary, bm25(sessions_fts) AS bm25_score "
+                    "FROM sessions_fts "
+                    "JOIN session_summaries s ON s.rowid = sessions_fts.rowid "
+                    f"WHERE sessions_fts MATCH ? AND {where_sql} "
+                    "ORDER BY bm25_score ASC, s.ended_at DESC "
+                    "LIMIT ?;"
+                )
+                rows = self._conn.execute(sql, [expr, *params, max_leads * 3]).fetchall()
+                for idx, row in enumerate(rows, start=1):
+                    key = (str(row["session_id"]), str(row["repo_scope"]))
+                    lead_scores[key] = lead_scores.get(key, 0.0) + (weight / (_RRF_K + idx))
+                    if key not in lead_rows:
+                        lead_rows[key] = row
+                if len(rows) >= max_leads:
+                    break
+
+        ordered = sorted(
+            lead_scores.items(),
+            key=lambda kv: (kv[1], str(lead_rows[kv[0]]["ended_at"])),
+            reverse=True,
+        )[:max_leads]
+        return tuple(
+            SessionLead(
+                session_id=str(lead_rows[key]["session_id"]),
+                repo_scope=str(lead_rows[key]["repo_scope"]),
+                started_at=str(lead_rows[key]["started_at"]),
+                ended_at=str(lead_rows[key]["ended_at"]),
+                num_events=int(lead_rows[key]["num_events"]),
+                summary=str(lead_rows[key]["summary"]),
+                rank=rank,
+            )
+            for rank, (key, _) in enumerate(ordered, start=1)
+        )
+
     def recall(self, req: RecallRequest) -> RecallResponse:
         if not req.queries or all(not q.strip() for q in req.queries):
             return RecallResponse(
@@ -788,6 +988,8 @@ class SqliteMuninRuntime:
                 hits=(),
                 empty_reason="empty_queries",
             )
+
+        session_leads = self._recall_session_leads(req)
 
         where_sql, where_params = self._filter_where(req, alias="d")
         all_query_tokens: set[str] = set()
@@ -928,7 +1130,8 @@ class SqliteMuninRuntime:
             return RecallResponse(
                 untrusted_data_banner=UNTRUSTED_DATA_BANNER,
                 hits=(),
-                empty_reason="no_matches",
+                session_leads=session_leads,
+                empty_reason=None if session_leads else "no_matches",
             )
 
         placeholders = ", ".join("?" for _ in candidate_ids)
@@ -1079,9 +1282,10 @@ class SqliteMuninRuntime:
         return RecallResponse(
             untrusted_data_banner=UNTRUSTED_DATA_BANNER,
             hits=tuple(selected_hits),
+            session_leads=session_leads,
             has_more=has_more,
             next_cursor=next_cursor,
-            empty_reason=None if selected_hits else "token_budget_exhausted",
+            empty_reason=None if (selected_hits or session_leads) else "token_budget_exhausted",
             approx_tokens=used_tokens,
         )
 
@@ -1224,7 +1428,75 @@ class SqliteMuninRuntime:
             f"UPDATE claim_sources SET claim_status = 'revoked' WHERE event_id IN ({placeholders}) OR claim_id = ?;",  # noqa: S608
             [*all_targets, target_id],
         )
+        # Cascade-invalidate any derived session_summaries referencing target_id or revoked events
+        # so revoked content can never leak through coarse summaries or sessions_fts.
+        target_set = set(all_targets)
+        summary_rows = self._conn.execute(
+            "SELECT session_id, repo_scope, source_event_ids FROM session_summaries;"
+        ).fetchall()
+        for srow in summary_rows:
+            sid = str(srow["session_id"])
+            scope = str(srow["repo_scope"])
+            try:
+                src_ids = json.loads(str(srow["source_event_ids"]))
+            except json.JSONDecodeError:
+                src_ids = []
+            if sid == target_id or (isinstance(src_ids, list) and any(str(x) in target_set for x in src_ids)):
+                self._conn.execute(
+                    "DELETE FROM session_summaries WHERE session_id = ? AND repo_scope = ?;",
+                    (sid, scope),
+                )
         self._conn.commit()
+
+    def _replay_session_summaries_manifest(
+        self,
+        repo_root: Path,
+        tombstones: set[str],
+        restored_event_ids: set[str],
+    ) -> None:
+        latest: dict[tuple[str, str], SessionSummary] = {}
+        for path in self._manifest_paths("session_summaries.jsonl", repo_root):
+            if not path.is_file():
+                continue
+            with path.open("r", encoding="utf-8", newline="") as fh:
+                for raw_line in fh:
+                    stripped = raw_line.rstrip("\r\n").strip()
+                    if not stripped:
+                        continue
+                    try:
+                        obj = json.loads(stripped)
+                        if not isinstance(obj, dict):
+                            continue
+                        raw_src_ids = obj.get("source_event_ids", [])
+                        src_ids = (
+                            tuple(str(x) for x in raw_src_ids)
+                            if isinstance(raw_src_ids, list)
+                            else ()
+                        )
+                        summary = SessionSummary(
+                            session_id=str(obj["session_id"]),
+                            repo_scope=str(obj["repo_scope"]),
+                            started_at=str(obj["started_at"]),
+                            ended_at=str(obj["ended_at"]),
+                            num_events=int(obj.get("num_events", len(src_ids))),
+                            summary=str(obj["summary"]),
+                            source_event_ids=src_ids,
+                            source_hash=str(obj.get("source_hash", "")),
+                        )
+                    except (json.JSONDecodeError, KeyError, ValueError, TypeError):
+                        continue
+                    latest[(summary.session_id, summary.repo_scope)] = summary
+
+        for summary in latest.values():
+            if summary.session_id in tombstones:
+                continue
+            if any(eid in tombstones for eid in summary.source_event_ids):
+                continue
+            if summary.source_event_ids and any(
+                eid not in restored_event_ids for eid in summary.source_event_ids
+            ):
+                continue
+            self._upsert_session_summary_in_tx(summary, tombstones)
 
     def _replay_claim_sources_manifest(
         self,
@@ -1358,6 +1630,7 @@ class SqliteMuninRuntime:
             self._conn.execute("DELETE FROM memory_docs;")
             self._conn.execute("DELETE FROM raw_events;")
             self._conn.execute("DELETE FROM claim_sources;")
+            self._conn.execute("DELETE FROM session_summaries;")
 
             for chunk_path in sorted(raw_dir.rglob("*.jsonl")):
                 if not chunk_path.is_file():
@@ -1386,6 +1659,7 @@ class SqliteMuninRuntime:
 
             self._replay_claim_sources_manifest(resolved_root, tombstones, seen_event_ids)
             self._reindex_okf_pages_in_tx(resolved_root, tombstones, seen_event_ids)
+            self._replay_session_summaries_manifest(resolved_root, tombstones, seen_event_ids)
             self._conn.commit()
         except Exception:
             self._conn.rollback()

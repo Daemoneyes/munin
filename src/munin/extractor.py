@@ -33,6 +33,7 @@ from munin.contracts import (
     TRUST_RANK,
     Origin,
     RawEvent,
+    SessionSummary,
     Trust,
 )
 from munin.llm_client import LLMClientError, chat_json
@@ -58,7 +59,8 @@ _DISTILLER_SYSTEM_PROMPT = (
     "- Step-by-step investigation narration ('let me check...', '先查一下...', '追一下进程链...').\n"
     "- Unanswered questions, greetings, image attachment placeholders, transient status.\n"
     "OUTPUT CONTRACT (STRICT):\n"
-    "- Return ONLY a valid JSON array (or [] if nothing is worth remembering).\n"
+    '- Return ONLY a valid JSON object: {"session_summary": "<concise 2-3 sentence English summary of goals, decisions, and outcomes, <= 360 chars>", "claims": [...]}.\n'
+    "- `claims` MUST be a JSON array (or [] if nothing is worth remembering).\n"
     "- `summary`: Clear, concise, self-contained ENGLISH statement (<= 220 chars), preserving exact file paths, IPs, commands, and negation. "
     "Resolve relative dates ('yesterday', 'last Friday', 'two weeks ago', '昨天', '上周') into absolute ISO dates (YYYY-MM-DD) using the entry's `ts`.\n"
     "- `evidence_quote`: BYTE-FOR-BYTE contiguous substring copied directly from the referenced event's text (16..200 chars, original language).\n"
@@ -308,6 +310,7 @@ def _distill_chunk_with_llm(
     endpoint: LLMEndpointConfig,
     policy: MuninPolicy,
     topic_registry: TopicRegistry | None = None,
+    summary_sink: list[str] | None = None,
 ) -> list[ExtractedFragment]:
     by_id: dict[str, tuple[RawEvent, str]] = {ev.event_id: (ev, txt) for ev, txt in chunk}
     transcript_lines: list[str] = []
@@ -324,11 +327,22 @@ def _distill_chunk_with_llm(
         "Session transcript:\n\n"
         + "\n".join(transcript_lines)
     )
-    raw_items = chat_json(
+    raw_payload = chat_json(
         endpoint,
         system_prompt=_DISTILLER_SYSTEM_PROMPT,
         user_prompt=user_prompt,
     )
+    if isinstance(raw_payload, dict):
+        raw_summary = raw_payload.get("session_summary")
+        if summary_sink is not None and isinstance(raw_summary, str):
+            clean_s = pre_redact(raw_summary).strip()[:420]
+            if len(clean_s) >= 12 and not policy.matches_noise(clean_s):
+                summary_sink.append(clean_s)
+        raw_items = raw_payload.get("claims", [])
+    elif isinstance(raw_payload, list):
+        raw_items = raw_payload
+    else:
+        return []
     if not isinstance(raw_items, list):
         return []
 
@@ -410,18 +424,102 @@ def _distill_chunk_with_llm(
     return out
 
 
+def _build_deterministic_session_summary(
+    events: Sequence[RawEvent],
+    fragments: Sequence[ExtractedFragment],
+) -> str:
+    """Build a concise, redacted 2-3 sentence fallback summary when LLM summary is absent."""
+    parts: list[str] = []
+    seen: set[str] = set()
+    for frag in fragments:
+        s = pre_redact(frag.summary).strip()
+        if s and s not in seen:
+            seen.add(s)
+            parts.append(s.rstrip(".") + ".")
+        if len(parts) >= 3:
+            break
+    if not parts:
+        for ev in events:
+            clean = " ".join(pre_redact(ev.text).split())
+            if len(clean) < 12:
+                continue
+            snippet = clean[:180].rstrip(".") + "."
+            if snippet not in seen:
+                seen.add(snippet)
+                parts.append(snippet)
+            if len(parts) >= 2:
+                break
+    return " ".join(parts)[:420].strip()
+
+
+def build_scoped_session_summaries(
+    events: Sequence[RawEvent],
+    *,
+    fragments: Sequence[ExtractedFragment] = (),
+    llm_summaries_by_scope: dict[str, list[str]] | None = None,
+    policy: MuninPolicy = DEFAULT_POLICY,
+) -> list[SessionSummary]:
+    """Build strictly repo-scoped SessionSummary records keyed by (session_id, repo_scope)."""
+    allowed_origins = frozenset(policy.extractable_origins)
+    by_key: dict[tuple[str, str], list[RawEvent]] = {}
+    for ev in events:
+        if ev.origin == "munin_echo" or ev.trust == "none":
+            continue
+        if ev.origin not in allowed_origins:
+            continue
+        if UNTRUSTED_DATA_BANNER in ev.text:
+            continue
+        if len(pre_redact(ev.text).strip()) < 12:
+            continue
+        safe_scope = pre_redact(ev.repo_scope)
+        by_key.setdefault((ev.session_id, safe_scope), []).append(ev)
+
+    frags_by_key: dict[tuple[str, str], list[ExtractedFragment]] = {}
+    for frag in fragments:
+        frags_by_key.setdefault((frag.session_id, frag.repo_scope), []).append(frag)
+
+    summaries: list[SessionSummary] = []
+    for (sid, scope), group in sorted(by_key.items()):
+        ordered = sorted(group, key=lambda e: (e.seq_no, e.event_id))
+        started_at = min(e.event_ts for e in ordered)
+        ended_at = max(e.event_ts for e in ordered)
+        llm_parts = (llm_summaries_by_scope or {}).get(scope, [])
+        if llm_parts:
+            merged = " ".join(dict.fromkeys(llm_parts))[:420].strip()
+        else:
+            merged = _build_deterministic_session_summary(
+                ordered, frags_by_key.get((sid, scope), ())
+            )
+        if not merged:
+            continue
+        summaries.append(
+            SessionSummary(
+                session_id=sid,
+                repo_scope=scope,
+                started_at=started_at,
+                ended_at=ended_at,
+                num_events=len(ordered),
+                summary=merged,
+                source_event_ids=tuple(e.event_id for e in ordered),
+                source_hash=_compute_session_range_hash(ordered),
+            )
+        )
+    return summaries
+
+
 def extract_fragments_from_events(
     events: Sequence[RawEvent],
     *,
     policy: MuninPolicy = DEFAULT_POLICY,
     distiller: LLMEndpointConfig | None = None,
     topic_registry: TopicRegistry | None = None,
+    llm_summaries_by_scope: dict[str, list[str]] | None = None,
 ) -> list[ExtractedFragment]:
     """Extract deterministic, redacted, verbatim-verified fragments from a session's events."""
     allowed_origins = frozenset(policy.extractable_origins)
 
     if distiller is not None and distiller.enabled:
-        eligible: list[tuple[RawEvent, str]] = []
+        eligible_by_scope: dict[str, list[tuple[RawEvent, str]]] = {}
         for ev in events:
             if ev.origin == "munin_echo" or ev.trust == "none":
                 continue
@@ -432,29 +530,35 @@ def extract_fragments_from_events(
             clean_text = pre_redact(ev.text)
             if len(clean_text.strip()) < 12:
                 continue
-            eligible.append((ev, clean_text))
+            safe_scope = pre_redact(ev.repo_scope)
+            eligible_by_scope.setdefault(safe_scope, []).append((ev, clean_text))
 
         llm_fragments: list[ExtractedFragment] = []
-        for chunk in _chunk_events_for_distiller(eligible, distiller.max_chunk_chars):
-            try:
-                llm_fragments.extend(
-                    _distill_chunk_with_llm(
-                        chunk,
-                        endpoint=distiller,
-                        policy=policy,
-                        topic_registry=topic_registry,
+        for scope, scoped_eligible in sorted(eligible_by_scope.items()):
+            scope_sink: list[str] = []
+            for chunk in _chunk_events_for_distiller(scoped_eligible, distiller.max_chunk_chars):
+                try:
+                    llm_fragments.extend(
+                        _distill_chunk_with_llm(
+                            chunk,
+                            endpoint=distiller,
+                            policy=policy,
+                            topic_registry=topic_registry,
+                            summary_sink=scope_sink,
+                        )
                     )
-                )
-            except LLMClientError:
-                # Fail gracefully per chunk to deterministic extraction so one timeout never loses data.
-                llm_fragments.extend(
-                    extract_fragments_from_events(
-                        [ev for ev, _ in chunk],
-                        policy=policy,
-                        distiller=None,
-                        topic_registry=topic_registry,
+                except LLMClientError:
+                    # Fail gracefully per chunk to deterministic extraction so one timeout never loses data.
+                    llm_fragments.extend(
+                        extract_fragments_from_events(
+                            [ev for ev, _ in chunk],
+                            policy=policy,
+                            distiller=None,
+                            topic_registry=topic_registry,
+                        )
                     )
-                )
+            if llm_summaries_by_scope is not None and scope_sink:
+                llm_summaries_by_scope[scope] = scope_sink
         return llm_fragments
 
     fragments: list[ExtractedFragment] = []
@@ -655,6 +759,7 @@ def run_phase1_extraction(
     for sid in stale_sessions:
         stale_file = inbox_dir / _session_inbox_filename(sid)
         stale_file.unlink(missing_ok=True)
+        runtime.delete_session_summaries(sid)
         cursors.pop(sid, None)
         sessions_pruned += 1
     if stale_sessions:
@@ -678,15 +783,25 @@ def run_phase1_extraction(
             continue
         to_extract.append((session_id, session_events, range_hash, inbox_file))
 
-    def _run_one(item: tuple[str, list[RawEvent], str, Path]) -> tuple[str, str, Path, list[ExtractedFragment]]:
+    def _run_one(
+        item: tuple[str, list[RawEvent], str, Path],
+    ) -> tuple[str, str, Path, list[ExtractedFragment], list[SessionSummary]]:
         sid, evs, rhash, ifile = item
+        llm_summaries: dict[str, list[str]] = {}
         extracted = extract_fragments_from_events(
             evs,
             policy=active_policy,
             distiller=active_config.distiller,
             topic_registry=topic_registry,
+            llm_summaries_by_scope=llm_summaries,
         )
-        return sid, rhash, ifile, extracted
+        summaries = build_scoped_session_summaries(
+            evs,
+            fragments=extracted,
+            llm_summaries_by_scope=llm_summaries,
+            policy=active_policy,
+        )
+        return sid, rhash, ifile, extracted, summaries
 
     # Bounded 4-worker parallel LLM distillation; persist inbox + manifest + cursor serially in order.
     if active_config.distiller.enabled and len(to_extract) > 1:
@@ -695,7 +810,9 @@ def run_phase1_extraction(
     else:
         results = [_run_one(item) for item in to_extract]
 
-    for session_id, range_hash, inbox_file, frags in results:
+    for session_id, range_hash, inbox_file, frags, session_summaries in results:
+        for summary in session_summaries:
+            runtime.upsert_session_summary(summary, persist_manifest=True)
         jsonl_content = "".join(
             json.dumps(asdict(f), ensure_ascii=False, sort_keys=True) + "\n"
             for f in frags
