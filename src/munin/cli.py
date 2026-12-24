@@ -491,6 +491,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         cfg = load_config(config_path=args.config, canonical_repo_root=args.canonical_repo)
         rt = create_runtime(args.data_dir)
         try:
+            if isinstance(rt, SqliteMuninRuntime):
+                rt.set_embedding_config(cfg.embedding)
+                rt.set_recall_config(cfg.recall)
             res = run_turn_probe(
                 rt,
                 prompt=prompt,
