@@ -49,9 +49,10 @@ Following `AGENTS.md` Section 3 (authentic multi-turn tool-calling session over 
 | `temporal_reasoning` | 0.0% | 10.0% | **70.0%** (7/10) |
 | **OVERALL (`n = 50`)** | **30.0%** | **46.0%** | **70.0% (35/50 · avg `2.20` MCP calls)** |
 
-**Ablation & 4-Bucket Failure Attribution (Full 100-Q Overnight Dream + L0 Run = `59.0%`)**:
-- Adding Turn-1 `l0-index` + `read_topic` over lossy Dream OKF pages **regressed** the exact same 50-Q slice from **`70.0%` → `64.0%`** (`multi_session` dropped `70% → 30%`, avg calls `2.20 → 1.88`) because the agent stopped early after reading lossy OKF summaries.
-- Deterministic 4-bucket replay on all 41 failed questions of the 100-Q run: only **`2/100` (2%)** had gold sessions completely missed by `recall()`; **`20/41` (48.8%)** had ALL gold sessions delivered in context (or abstention) yet failed at the fast Reader (`mai-code-2-flash`); **`11/41` (26.8%)** were routing failures (`calls=0` or `read_topic`-only). This directly motivated cutting default MCP cleanly back to **2 lossless tools (`recall` + `inspect_raw`)** and disabling Turn-1 `l0-index` injection.
+**Paired Full 100-Q Ablation (3-Tool Dream + L0 vs. 2-Tool Raw-First `recall` + `inspect_raw`, `mai-code-2-flash`, 8K budget)**:
+- Removing Turn-1 `l0-index` and `read_topic` lifted **`multi_session` by `+20.0pt`** (`35.0% → 55.0%`, `+6/-2`), lifted **all 4 answerable categories (`n=80`) from `60.0% → 63.8%` (`+3.8pt`)**, and cut `calls=0` from `8 → 3`.
+- However, `abstention` (`n=20`) dropped `55.0% → 40.0%` (`+2/-5`) under the wider 8K raw context, keeping overall 100-Q accuracy tied at **`59.0%`** (`+14/-14` paired).
+- Session-level replay on the 41 failures showed only **`2/100` (2%)** completely missed gold sessions in `recall()`; the remaining failures split between missing specific turns within a hit session (lack of `inspect_raw` expansion), partial multi-session coverage, and over-answering on abstention.
 
 ---
 
