@@ -16,8 +16,8 @@ from munin.probe import _scope_matches, parse_okf_frontmatter_meta, render_compa
 from munin.store import SqliteMuninRuntime
 
 _MCP_INSTRUCTIONS = (
-    "Munin provides read-only local memory via 3 tools: recall (ranked hits + session_leads), inspect_raw (verbatim turns), and read_topic (optional OKF wiki). "
-    "Start historical questions directly with recall() using 2-3 short keyword/alias queries; only call read_topic() when an OKF topic is relevant. "
+    "Munin provides read-only local memory via 3 tools: recall (ranked hits + session_leads over full logs), inspect_raw (verbatim turns), and read_topic (distilled OKF highlight index, NOT the complete log). "
+    "Start historical questions with recall() using 2-3 short keyword/alias queries; use read_topic() for topic overviews, and always fall back to recall() if a detail is missing or requires counting/aggregating across sessions. "
     "MULTI-SESSION RULE: For totals ('how many'), updates ('latest'/'current'), or timeline questions, NEVER stop at the first older hit — "
     "re-run recall() with exclude_sessions=[seen_ids] or time_from=<last_ts> to verify whether later sessions added or updated facts, and inspect key hits via inspect_raw(). "
     "DRIFT RULE: Treat recalled memory as historical leads, NOT live ground truth; verify code/configs against the live repo before acting."
@@ -39,7 +39,9 @@ TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
         "description": (
             "Read-only L0/L1 progressive OKF reader: omit `topic` (or pass 'index') to list all "
             "canonical topics (okf/index.md); pass a topic slug (e.g. 'tern' or 'munin/design') "
-            "for a compact 1-line-per-claim AI reference with event_id pointers."
+            "for a compact 1-line-per-claim AI reference with event_id pointers. "
+            "Note: OKF is a distilled highlight index, NOT the complete log — if a detail is missing "
+            "or requires counting/aggregating across sessions, also query `recall`."
         ),
         "inputSchema": {
             "type": "object",
