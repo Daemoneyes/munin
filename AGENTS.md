@@ -24,3 +24,9 @@ uv run munin eval-poisoning
 4. **No Double Registration in OMP**: `connectors/omp/index.ts` is installed via `~/.omp/agent/extensions/munin-connector/index.ts` auto-discovery ONLY — never also listed in `~/.omp/agent/config.yml`.
 5. **Fail-Open Host Safety**: Detached `spawn()` calls in IDE connectors MUST attach an `error` event listener so missing binaries never emit unhandled errors into the host agent.
 6. **Non-Destructive Ingest & Revocation**: Malformed/truncated JSONL lines MUST fail the session ingest without deleting previously indexed events; `forget_source` tombstones MUST be respected across `recall`, `inspect_raw`, `read_topic`, and `rebuild_from_repo`.
+
+## 3. Benchmark Evaluation Discipline (Multi-Turn Agent Session Mandatory)
+
+- **NEVER evaluate Munin with 1-shot single-`recall` pass-through scripts as headline product benchmarks.** Single-pass scripts cannot perform query reformulation, alias expansion, `session_leads` → `session_id`/time-range drill-down, multi-hop follow-ups, or `inspect_raw` verification — running them as end-to-end benchmarks wastes tokens and misrepresents real performance.
+- **Every end-to-end benchmark MUST run an authentic multi-turn agent session (at least 2–6 tool turns)** driving Munin's real 3-tool MCP interface (`read_topic`, `recall`, `inspect_raw`) via native tool calling (e.g., cheap/fast agent model like `mai-code-2-flash` or production host model).
+- Single-pass retriever scripts are ONLY permitted for isolated low-level A/B ablation (e.g., pure FTS5 vs. FTS5 + embedding threshold calibration) and MUST be explicitly labeled as retriever-only ablations, never agent end-to-end scores.

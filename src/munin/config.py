@@ -79,7 +79,7 @@ class EmbeddingConfig:
     index_timeout_seconds: float = 30.0
     batch_size: int = 32
     max_chunk_chars: int = 2400
-    min_similarity: float = 0.28
+    min_similarity: float = 0.71
 
     def __post_init__(self) -> None:
         if self.enabled:
@@ -153,7 +153,7 @@ def _parse_embedding(raw: object) -> EmbeddingConfig:
         index_timeout_seconds=float(raw.get("index_timeout_seconds", 30.0)),
         batch_size=int(raw.get("batch_size", 32)),
         max_chunk_chars=int(raw.get("max_chunk_chars", 2400)),
-        min_similarity=float(raw.get("min_similarity", 0.28)),
+        min_similarity=float(raw.get("min_similarity", 0.71)),
     )
 
 
