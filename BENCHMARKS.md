@@ -34,7 +34,20 @@ To separate retrieval loss from reader loss under the exact same official protoc
 | `Munin` Multi-Turn (`≤5` turns) | 3.26 | **85.0%** | **70.0%** | 45.0% | 30.0% | 20.0% | 50.0% |
 | **`Oracle` Gold Sessions (reference)** | — | 55.0% | 90.0% | 90.0% | 60.0% | 75.0% | **74.0%** |
 
-- **Takeaway**: On the exact same 100-question stratified slice, zero-vector `Munin` 1-Pass (`59.0%`, 2 calls: `recall` + `inspect_raw`) is 15 percentage points below the `Oracle` gold-session reference (`74.0%`) and ahead of `rg` multi-turn (`53.0%`, 3.28 calls). Full-set 500/500 QA is **`62.0%`**. Closing the remaining retrieval gap on conversational benchmarks requires semantic synonym recall (optional local embedding channel), while exceeding raw-transcript Oracle requires write-time structured distillation.
+- **Takeaway**: On the exact same 100-question stratified slice, zero-vector `Munin` 1-Pass (`59.0%`, 2 calls: `recall` + `inspect_raw`) is 15 percentage points below the `Oracle` gold-session reference (`74.0%`) and ahead of `rg` multi-turn (`53.0%`, 3.28 calls). Full-set 500/500 QA is **`62.0%`**.
+
+### Authentic Multi-Turn MCP Agent Evaluation (`EmbeddingGemma 2 BF16` 512d + `session_summaries`, `n = 50` Stratified)
+
+Following `AGENTS.md` Section 3 (authentic multi-turn tool-calling session over Munin's real 3-tool MCP server `read_topic` / `recall` / `inspect_raw`, `min_similarity = 0.71`, zero write-time LLM graph extraction, native Apple Silicon MLX `mlx-community/embeddinggemma-2-bf16`, `mai-code-2-flash` host agent, `claude-haiku-5.5` Official Judge, exact first 10 questions/category from the `seed = 42` slice):
+
+| Category (`n = 10` / cat) | Prior FTS5 Multi-Turn (`haiku-5.5`) | Prior FTS5 1-Pass (`haiku-5.5`) | **Munin Multi-Turn MCP Agent (`mai-code-2-flash` + `EmbeddingGemma 2`)** |
+|---|---:|---:|---:|
+| `abstention` | 100.0% | 100.0% | **70.0%** (7/10) |
+| `information_extraction` | 40.0% | 50.0% | **60.0%** (6/10) |
+| `knowledge_update` | 10.0% | 50.0% | **80.0%** (8/10) |
+| `multi_session` | 0.0% | 20.0% | **70.0%** (7/10) |
+| `temporal_reasoning` | 0.0% | 10.0% | **70.0%** (7/10) |
+| **OVERALL (`n = 50`)** | **30.0%** | **46.0%** | **70.0% (35/50 · avg `2.20` MCP calls)** |
 
 ---
 
@@ -43,16 +56,17 @@ To separate retrieval loss from reader loss under the exact same official protoc
 Dataset: `snap-research/locomo` (`data/locomo10.json`, all 10 multi-session dialogues including photo `blip_caption` metadata; note that all 1,986 QA items are clustered within 10 conversations).
 Setup: Single-shot `munin recall` (≤2,000 tokens, zero vector DB) + `claude-haiku-5.5` Reader & Judge.
 
-| Category | n | `Munin` Single-Shot QA (`haiku-5.5`) |
-|---|---:|---:|
-| Cat 1 (`multi_hop`) | 282 | 27.0% |
-| Cat 2 (`temporal`) | 321 | 43.0% |
-| Cat 3 (`open_domain`) | 96 | 10.4% |
-| Cat 4 (`single_hop`) | 841 | 55.9% |
-| **Headline — Standard Answerable (Cat 1–4)** | **1,540** | **45.1%** |
-| *Separate — Adversarial / Unanswerable (Cat 5)* | *446* | **81.8%** |
+| Category | n | `Munin` Single-Shot FTS5 (`haiku-5.5`) | **`Munin` Single-Shot + `EmbeddingGemma 2 BF16` (`min_similarity=0.71`)** | Delta |
+|---|---:|---:|---:|---:|
+| Cat 1 (`multi_hop`) | 282 | 27.0% | **31.6%** | **`+4.6pt`** |
+| Cat 2 (`temporal`) | 321 | **43.0%** | 42.4% | `-0.6pt` |
+| Cat 3 (`open_domain`) | 96 | 10.4% | **16.7%** | **`+6.3pt`** |
+| Cat 4 (`single_hop`) | 841 | 55.9% | **56.6%** | **`+0.7pt`** |
+| **Headline — Standard Answerable (Cat 1–4)** | **1,540** | **45.1%** | **46.6%** | **`+1.5pt`** |
+| *Separate — Adversarial / Unanswerable (Cat 5)* | *446* | **81.8%** | **81.6%** | `-0.2pt` |
+| *All 5 Categories Combined* | *1,986* | *53.3%* | **54.4%** | **`+1.1pt`** |
 
-**Key Takeaway**: Single-shot lexical `recall` handles `single_hop` (55.9%), `temporal` (43.0%), and `adversarial` abstention (81.8%) cleanly without embeddings, while `multi_hop` (27.0%) and `open_domain` (10.4%) again highlight the ceiling of single-shot retrieval compared to multi-turn agentic search.
+**Key Takeaway (Retriever-Only Ablation)**: Calibrating `min_similarity = 0.71` for `EmbeddingGemma 2 BF16` (`512d` MRL) lifts `open_domain` (`+6.3pt`) and `multi_hop` (`+4.6pt`) while keeping adversarial abstention (`81.6%` vs `81.8%`) intact. Multi-hop conversational QA remains bounded in single-shot mode and benefits substantially from multi-turn agentic search.
 
 ---
 

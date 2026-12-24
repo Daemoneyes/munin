@@ -25,7 +25,7 @@ _MCP_INSTRUCTIONS = (
 
 MCP_PROTOCOL_VERSION = "2024-11-05"
 _MIN_TOKENS = 64
-_MAX_TOKENS = 8000
+_MAX_TOKENS = 16000
 _MIN_WINDOW_TURNS = 0
 _MAX_WINDOW_TURNS = 5
 _MAX_QUERIES = 16
@@ -103,7 +103,7 @@ TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
                 "cursor": {"type": "string", "description": "Pagination cursor from prior recall."},
                 "max_tokens": {
                     "type": "integer",
-                    "default": 1800,
+                    "default": 8000,
                     "minimum": _MIN_TOKENS,
                     "maximum": _MAX_TOKENS,
                 },
@@ -415,7 +415,7 @@ def handle_mcp_request(
                     exclude_sessions=tuple(excl),
                     cursor=_parse_optional_str(args, "cursor"),
                     max_tokens=_parse_bounded_int(
-                        args, "max_tokens", default=1800, lo=_MIN_TOKENS, hi=_MAX_TOKENS
+                        args, "max_tokens", default=8000, lo=_MIN_TOKENS, hi=_MAX_TOKENS
                     ),
                     include_superseded=_parse_bool(args, "include_superseded", default=False),
                 )
