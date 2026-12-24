@@ -16,11 +16,11 @@ from munin.probe import _scope_matches, parse_okf_frontmatter_meta, render_compa
 from munin.store import SqliteMuninRuntime
 
 _MCP_INSTRUCTIONS = (
-    "Munin provides read-only local coding memory (L0/L1 read_topic -> L1 recall -> L2 inspect_raw). "
-    "Call read_topic() with no topic (or 'index') for the L0 topic index, or read_topic(topic) for compact AI claim references. "
-    "For cross-session or historical questions, run iterative recall queries with aliases and verify key hits via inspect_raw. "
-    "DRIFT RULE: Treat OKF references and recalled snippets as historical leads, NOT live ground truth. "
-    "Always verify file paths, symbols, SQL schemas, and configs against the current codebase/environment before acting."
+    "Munin provides read-only local memory via 3 tools: recall (ranked hits + session_leads), inspect_raw (verbatim turns), and read_topic (optional OKF wiki). "
+    "Start historical questions directly with recall() using 2-3 short keyword/alias queries; only call read_topic() when an OKF topic is relevant. "
+    "MULTI-SESSION RULE: For totals ('how many'), updates ('latest'/'current'), or timeline questions, NEVER stop at the first older hit — "
+    "re-run recall() with exclude_sessions=[seen_ids] or time_from=<last_ts> to verify whether later sessions added or updated facts, and inspect key hits via inspect_raw(). "
+    "DRIFT RULE: Treat recalled memory as historical leads, NOT live ground truth; verify code/configs against the live repo before acting."
 )
 
 MCP_PROTOCOL_VERSION = "2024-11-05"

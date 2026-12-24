@@ -224,8 +224,10 @@ def build_relaxed_fts_queries(raw_query: str) -> list[tuple[str, float]]:
         if primary_unique:
             _push(" AND ".join(_quote_fts_token(t) for t in primary_unique), 0.9)
 
-        # Stage 3: Controlled OR relaxation over all normalized non-stopword tokens
-        or_tokens = list(dict.fromkeys(norm_tokens))
+        # Stage 3: Controlled OR relaxation over informative tokens (drop 1-char ASCII like 'h'/'m' from 'H&M')
+        or_tokens = list(
+            dict.fromkeys(t for t in norm_tokens if not (t.isascii() and len(t) < 2))
+        )
         if len(or_tokens) > 1:
             _push(" OR ".join(_quote_fts_token(t) for t in or_tokens), 0.65)
 
