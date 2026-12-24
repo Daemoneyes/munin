@@ -21,6 +21,7 @@ from munin.consolidator import (
 )
 from munin.contracts import RecallRequest
 from munin.doctor import run_doctor
+from munin.embeddings import EmbeddingClientError, run_index_vec
 from munin.eval.runner import run_poisoning_gate
 from munin.extractor import run_phase1_extraction
 from munin.ingest_omp import ingest_omp_sessions
@@ -185,6 +186,21 @@ def build_parser() -> argparse.ArgumentParser:
     approve_parser.add_argument("--digest", default=None, help="Optional SHA-256 of reviewed Markdown.")
     approve_parser.add_argument("--data-dir", type=Path, default=None)
 
+    index_vec_parser = subparsers.add_parser(
+        "index-vec",
+        help="Incrementally backfill local events_vec and sessions_vec embeddings (newest-first, resumable).",
+    )
+    index_vec_parser.add_argument("--data-dir", type=Path, default=None)
+    index_vec_parser.add_argument("--canonical-repo", type=Path, default=None)
+    index_vec_parser.add_argument("--config", type=Path, default=None)
+    index_vec_parser.add_argument(
+        "--max-seconds",
+        type=float,
+        default=None,
+        help="Optional wall-clock budget in seconds (stops cleanly between batches).",
+    )
+    index_vec_parser.add_argument("--batch-size", type=int, default=None)
+
     stats_parser = subparsers.add_parser(
         "stats",
         help="Show local telemetry funnel (probe hit/inject/timeout rates, MCP adoption, ingest health).",
@@ -298,12 +314,36 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command == "mcp":
         rt = create_runtime(args.data_dir)
         try:
+            cfg = load_config(canonical_repo_root=args.canonical_repo)
+            if isinstance(rt, SqliteMuninRuntime):
+                rt.set_embedding_config(cfg.embedding)
             return serve_stdio(
                 rt,
                 bound_repo_scope=args.repo_scope,
                 bound_worktree_root=args.worktree_root,
                 bound_canonical_repo=args.canonical_repo,
             )
+        finally:
+            rt.close()
+
+    if args.command == "index-vec":
+        rt = create_runtime(args.data_dir)
+        try:
+            if not isinstance(rt, SqliteMuninRuntime):
+                raise TypeError("index-vec requires SqliteMuninRuntime")
+            cfg = load_config(config_path=args.config, canonical_repo_root=args.canonical_repo)
+            try:
+                v_rep = run_index_vec(
+                    rt,
+                    cfg.embedding,
+                    max_seconds=args.max_seconds,
+                    batch_size=args.batch_size,
+                )
+            except EmbeddingClientError as exc:
+                print(json.dumps({"error": str(exc)}, ensure_ascii=False))
+                return 1
+            print(json.dumps(dataclasses.asdict(v_rep), ensure_ascii=False))
+            return 0
         finally:
             rt.close()
 
@@ -327,6 +367,13 @@ def main(argv: Sequence[str] | None = None) -> int:
                 promoted_pages, linked_claims = promote_all_proposals_to_okf(
                     rt, canonical_repo_root=canon, holder_id=args.holder_id
                 )
+            vec_summary: dict[str, object] | None = None
+            if cfg.embedding.enabled:
+                try:
+                    vec_rep = run_index_vec(rt, cfg.embedding, max_seconds=300.0)
+                    vec_summary = dataclasses.asdict(vec_rep)
+                except EmbeddingClientError as exc:
+                    vec_summary = {"error": str(exc)}
             git_pushed = False
             git_bin = shutil.which("git")
             if args.git_push and git_bin and (canon / ".git").exists():
@@ -370,6 +417,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                         },
                         "promoted_pages": promoted_pages,
                         "linked_claims": linked_claims,
+                        "index_vec": vec_summary,
                         "git_pushed": git_pushed,
                     },
                     ensure_ascii=False,

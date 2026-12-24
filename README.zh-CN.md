@@ -180,6 +180,81 @@ cp connectors/omp/index.ts ~/.omp/agent/extensions/munin-connector/index.ts
 
 ---
 
+## 7. 可选本地语义向量检索（`[embedding]`，默认关闭）
+
+Munin 默认零额外依赖、纯本地 SQLite FTS5 开箱即用。启用 `[embedding]` 后，`recall` 会在同一个单文件 `munin.db` 中自动融合 **FTS5（带 Exact-Lane 精确代码符号保底）** + **`events_vec`** + **`sessions_vec`**；若本地向量服务离线，会在 `1.5s` 内自动熔断降级为纯 FTS5，绝不阻塞主对话。
+
+推荐安装可选 `numpy` 加速包（数万条向量毫秒级扫描）：
+
+```bash
+uv pip install -e ".[vec]"
+```
+
+### macOS（Apple Silicon — 原生 MLX，推荐）
+
+在 Apple Silicon 上使用原生 MLX 拉起 `EmbeddingGemma`（提供标准 OpenAI `/v1/embeddings` 接口）：
+
+```bash
+# 方式 A：原生 MLX（通过 uvx 一行拉起）
+uvx mlx-openai-server launch \
+  --model-path mlx-community/embeddinggemma-300m-bf16 \
+  --model-type embeddings \
+  --host 127.0.0.1 --port 11435
+
+# 方式 B：Ollama
+ollama pull embeddinggemma
+```
+
+在 `<canonical_repo>/config.toml`（或 `~/.config/munin/config.toml`）中加入：
+
+```toml
+[embedding]
+enabled = true
+base_url = "http://127.0.0.1:11435/v1"          # Ollama 请改为 http://127.0.0.1:11434/v1
+model = "mlx-community/embeddinggemma-300m-bf16" # Ollama 请改为 "embeddinggemma"
+dimensions = 512                                 # MRL 截断至 512 维 + L2 归一化
+query_prefix = "task: search result | query: "
+doc_prefix = "title: none | text: "
+query_timeout_seconds = 1.5
+batch_size = 32
+```
+
+### Windows / Linux（无独立显卡 CPU 机器同样可用 — Ollama / `llama.cpp`）
+
+适配无独显办公本（如 12 代 Intel i7 + 32 GB 内存）：
+
+```powershell
+# 方式 A：Ollama（Windows PowerShell / Linux，开箱即用）
+ollama pull embeddinggemma
+# 默认自动监听 http://127.0.0.1:11434/v1/embeddings
+
+# 方式 B：llama.cpp（x86_64 纯 CPU 推荐 Q8_0 量化 GGUF）
+llama-server -m embeddinggemma-q8_0.gguf --embeddings --host 127.0.0.1 --port 11435 -t 8
+```
+
+```toml
+[embedding]
+enabled = true
+base_url = "http://127.0.0.1:11434/v1"   # Ollama 默认端口（llama-server 改为 11435）
+model = "embeddinggemma"
+dimensions = 512
+query_prefix = "task: search result | query: "
+doc_prefix = "title: none | text: "
+query_timeout_seconds = 1.5
+batch_size = 16                          # 纯 CPU 建议用较小批大小以控制内存
+```
+
+### 一次性增量回填历史数据（支持断点续跑与限时）
+
+```bash
+# 从最新对话开始分批回填，每批提交，随时 Ctrl+C 下次自动续跑
+uv run munin index-vec --data-dir ~/.local/share/munin --canonical-repo ~/munin-memory --max-seconds 300
+```
+
+启用后，每晚定时 `munin sleep` 也会在 Phase 2 合并完成后自动增量回填新增向量。
+
+---
+
 ### 本地验证与公开基准评测
 
 全量第三方公开基准实测数据见 **[BENCHMARKS.md](./BENCHMARKS.md)**（全量 **LongMemEval-S** 500/500、全量 **LoCoMo** 10 段对话 1,540+446 题、全量 **Continual Learning Bench** `schema_drift` 40/40 × 3 组）。
