@@ -11,6 +11,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Self, cast
 
+from munin.config import EmbeddingConfig
 from munin.contracts import (
     TRUST_RANK,
     ClaimSourceLink,
@@ -27,6 +28,7 @@ from munin.contracts import (
     SessionSummary,
     Trust,
 )
+from munin.embeddings import EmbeddingClientError, cosine_top_k, embed_texts
 from munin.fts import (
     _EN_STOPWORDS,
     build_relaxed_fts_queries,
@@ -185,6 +187,30 @@ CREATE TRIGGER IF NOT EXISTS session_summaries_au AFTER UPDATE ON session_summar
     VALUES (new.rowid, new.summary, new.search_text);
 END;
 
+CREATE TABLE IF NOT EXISTS events_vec (
+    event_id      TEXT NOT NULL,
+    chunk_ix      INTEGER NOT NULL DEFAULT 0,
+    content_hash  TEXT NOT NULL,
+    profile_hash  TEXT NOT NULL,
+    dims          INTEGER NOT NULL,
+    vec           BLOB NOT NULL,
+    updated_at    TEXT NOT NULL,
+    PRIMARY KEY (event_id, chunk_ix)
+);
+CREATE INDEX IF NOT EXISTS idx_events_vec_profile ON events_vec(profile_hash);
+
+CREATE TABLE IF NOT EXISTS sessions_vec (
+    session_id    TEXT NOT NULL,
+    repo_scope    TEXT NOT NULL,
+    content_hash  TEXT NOT NULL,
+    profile_hash  TEXT NOT NULL,
+    dims          INTEGER NOT NULL,
+    vec           BLOB NOT NULL,
+    updated_at    TEXT NOT NULL,
+    PRIMARY KEY (session_id, repo_scope)
+);
+CREATE INDEX IF NOT EXISTS idx_sessions_vec_profile ON sessions_vec(profile_hash);
+
 CREATE TABLE IF NOT EXISTS telemetry_events (
     id            INTEGER PRIMARY KEY AUTOINCREMENT,
     ts            TEXT NOT NULL,
@@ -194,6 +220,8 @@ CREATE TABLE IF NOT EXISTS telemetry_events (
     payload_json  TEXT NOT NULL
 );
 """
+
+_EXACT_SYMBOL_RE = re.compile(r"[A-Za-z0-9_./:-]*[-_/.:0-9][A-Za-z0-9_./:-]*")
 
 _RRF_K = 60.0
 _LEXICAL_BUCKET_LIMIT = 30
@@ -361,10 +389,16 @@ def _hit_token_cost(hit: RecallHit) -> int:
 class SqliteMuninRuntime:
     """Local SQLite3 FTS5 implementation of MuninRuntimeProtocol."""
 
-    def __init__(self, data_dir: Path | None = None) -> None:
+    def __init__(
+        self,
+        data_dir: Path | None = None,
+        *,
+        embedding_config: EmbeddingConfig | None = None,
+    ) -> None:
         self._data_dir = (data_dir or (Path.home() / ".munin")).resolve()
         self._data_dir.mkdir(parents=True, exist_ok=True)
         self._data_dir.chmod(0o700)
+        self._embedding_config = embedding_config or EmbeddingConfig()
         self._db_path = self._data_dir / "munin.db"
         self._conn = sqlite3.connect(str(self._db_path))
         self._finalizer = weakref.finalize(self, self._conn.close)
@@ -375,6 +409,10 @@ class SqliteMuninRuntime:
         self._conn.execute("PRAGMA foreign_keys=ON;")
         self._conn.executescript(_SCHEMA_SQL)
         self._conn.commit()
+
+    def set_embedding_config(self, cfg: EmbeddingConfig) -> None:
+        """Attach or update optional local embedding configuration on this runtime."""
+        self._embedding_config = cfg
 
     def close(self) -> None:
         if self._finalizer.alive:
@@ -910,12 +948,7 @@ class SqliteMuninRuntime:
         )
         self._conn.commit()
 
-    def _recall_session_leads(
-        self,
-        req: RecallRequest,
-        *,
-        max_leads: int = 5,
-    ) -> tuple[SessionLead, ...]:
+    def _session_filter_where(self, req: RecallRequest) -> tuple[str, list[Any]]:
         clauses: list[str] = ["1 = 1"]
         params: list[Any] = []
         if req.repo_scope is not None:
@@ -937,8 +970,45 @@ class SqliteMuninRuntime:
             placeholders = ", ".join("?" for _ in excluded)
             clauses.append(f"s.session_id NOT IN ({placeholders})")
             params.extend(sorted(excluded))
-        where_sql = " AND ".join(clauses)
+        return " AND ".join(clauses), params
 
+    def _browse_session_leads(
+        self,
+        req: RecallRequest,
+        *,
+        max_leads: int = 10,
+    ) -> tuple[SessionLead, ...]:
+        where_sql, params = self._session_filter_where(req)
+        rows = self._conn.execute(
+            "SELECT s.session_id, s.repo_scope, s.started_at, s.ended_at, "  # noqa: S608
+            "       s.num_events, s.summary "
+            "FROM session_summaries s "
+            f"WHERE {where_sql} "
+            "ORDER BY s.ended_at DESC "
+            "LIMIT ?;",
+            [*params, max_leads],
+        ).fetchall()
+        return tuple(
+            SessionLead(
+                session_id=str(row["session_id"]),
+                repo_scope=str(row["repo_scope"]),
+                started_at=str(row["started_at"]),
+                ended_at=str(row["ended_at"]),
+                num_events=int(row["num_events"]),
+                summary=str(row["summary"]),
+                rank=rank,
+            )
+            for rank, row in enumerate(rows, start=1)
+        )
+
+    def _recall_session_leads(
+        self,
+        req: RecallRequest,
+        *,
+        query_vec: list[float] | None = None,
+        max_leads: int = 5,
+    ) -> tuple[SessionLead, ...]:
+        where_sql, params = self._session_filter_where(req)
         lead_scores: dict[tuple[str, str], float] = {}
         lead_rows: dict[tuple[str, str], sqlite3.Row] = {}
         for q in req.queries:
@@ -963,6 +1033,39 @@ class SqliteMuninRuntime:
                 if len(rows) >= max_leads:
                     break
 
+        # Optional semantic session-vector fusion (sessions_vec) with weighted RRF
+        if query_vec is not None and self._embedding_config.enabled:
+            prof_hash = self._embedding_config.profile_hash()
+            vec_rows = self._conn.execute(
+                "SELECT s.session_id, s.repo_scope, s.started_at, s.ended_at, "  # noqa: S608
+                "       s.num_events, s.summary, v.vec "
+                "FROM sessions_vec v "
+                "JOIN session_summaries s "
+                "  ON s.session_id = v.session_id AND s.repo_scope = v.repo_scope "
+                f"WHERE v.profile_hash = ? AND v.dims = ? AND {where_sql};",
+                [prof_hash, self._embedding_config.dimensions, *params],
+            ).fetchall()
+            if vec_rows:
+                row_map: dict[str, sqlite3.Row] = {}
+                cands: list[tuple[str, bytes]] = []
+                for vr in vec_rows:
+                    ckey = f"{vr['session_id']}\x00{vr['repo_scope']}"
+                    row_map[ckey] = vr
+                    cands.append((ckey, bytes(vr["vec"])))
+                top_vec = cosine_top_k(
+                    query_vec,
+                    cands,
+                    dims=self._embedding_config.dimensions,
+                    min_similarity=self._embedding_config.min_similarity,
+                    top_k=max_leads * 2,
+                )
+                for vrank, (ckey, _sim) in enumerate(top_vec, start=1):
+                    vr = row_map[ckey]
+                    key = (str(vr["session_id"]), str(vr["repo_scope"]))
+                    lead_scores[key] = lead_scores.get(key, 0.0) + (0.5 / (_RRF_K + vrank))
+                    if key not in lead_rows:
+                        lead_rows[key] = vr
+
         ordered = sorted(
             lead_scores.items(),
             key=lambda kv: (kv[1], str(lead_rows[kv[0]]["ended_at"])),
@@ -981,15 +1084,81 @@ class SqliteMuninRuntime:
             for rank, (key, _) in enumerate(ordered, start=1)
         )
 
+    def _embed_query_if_enabled(self, queries: tuple[str, ...]) -> list[float] | None:
+        if not self._embedding_config.enabled:
+            return None
+        joined = " ; ".join(q.strip() for q in queries if q.strip())
+        if not joined:
+            return None
+        try:
+            vecs = embed_texts([joined], self._embedding_config, is_query=True)
+            return vecs[0] if vecs else None
+        except EmbeddingClientError:
+            return None
+
+    def _recall_event_vectors(
+        self,
+        query_vec: list[float],
+        where_sql: str,
+        where_params: list[Any],
+        *,
+        top_k: int = _LEXICAL_BUCKET_LIMIT,
+    ) -> tuple[list[tuple[str, float]], float]:
+        """Scan pre-filtered events_vec BLOBs; returns (top_k (event_id, sim), coverage)."""
+        prof_hash = self._embedding_config.profile_hash()
+        dims = self._embedding_config.dimensions
+        rows = self._conn.execute(
+            "SELECT v.event_id, v.vec "  # noqa: S608
+            "FROM events_vec v "
+            "JOIN raw_events d ON d.event_id = v.event_id "
+            "WHERE v.profile_hash = ? AND v.dims = ? "
+            f"  AND {where_sql.replace('d.status != \'revoked\'', '1 = 1')} "
+            "  AND NOT EXISTS ("
+            "      SELECT 1 FROM claim_sources c "
+            "      WHERE c.event_id = d.event_id AND c.claim_status = 'revoked'"
+            "  );",
+            [prof_hash, dims, *where_params],
+        ).fetchall()
+        if not rows:
+            return [], 0.0
+        indexed_ids = {str(r["event_id"]) for r in rows}
+        total_row = self._conn.execute(
+            "SELECT COUNT(DISTINCT d.event_id) AS cnt FROM memory_docs d "  # noqa: S608
+            f"WHERE {where_sql};",
+            where_params,
+        ).fetchone()
+        total_cnt = int(total_row["cnt"]) if total_row is not None else len(indexed_ids)
+        coverage = min(1.0, len(indexed_ids) / max(1, total_cnt))
+        cands = [(str(r["event_id"]), bytes(r["vec"])) for r in rows]
+        hits = cosine_top_k(
+            query_vec,
+            cands,
+            dims=dims,
+            min_similarity=self._embedding_config.min_similarity,
+            top_k=top_k,
+        )
+        return hits, coverage
+
     def recall(self, req: RecallRequest) -> RecallResponse:
-        if not req.queries or all(not q.strip() for q in req.queries):
+        non_empty_queries = tuple(q for q in req.queries if q.strip())
+        if not non_empty_queries:
+            # Time-range / session_id browse mode: return recent scoped session_leads cleanly!
+            if req.time_from is not None or req.time_to is not None or req.session_id is not None:
+                browsed = self._browse_session_leads(req, max_leads=10)
+                return RecallResponse(
+                    untrusted_data_banner=UNTRUSTED_DATA_BANNER,
+                    hits=(),
+                    session_leads=browsed,
+                    empty_reason=None if browsed else "no_matches",
+                )
             return RecallResponse(
                 untrusted_data_banner=UNTRUSTED_DATA_BANNER,
                 hits=(),
                 empty_reason="empty_queries",
             )
 
-        session_leads = self._recall_session_leads(req)
+        query_vec = self._embed_query_if_enabled(non_empty_queries)
+        session_leads = self._recall_session_leads(req, query_vec=query_vec)
 
         where_sql, where_params = self._filter_where(req, alias="d")
         all_query_tokens: set[str] = set()
@@ -1075,7 +1244,18 @@ class SqliteMuninRuntime:
                     row_weight / (_RRF_K + final_rank)
                 )
 
-        lexical_ids = [
+        # Bucket 1b: Optional Semantic Vector lane (events_vec) with weighted RRF + coverage damping
+        vec_scores: dict[str, float] = {}
+        if query_vec is not None and self._embedding_config.enabled:
+            vec_hits, coverage = self._recall_event_vectors(
+                query_vec, where_sql, where_params, top_k=_LEXICAL_BUCKET_LIMIT
+            )
+            cov_weight = 0.60 * max(0.25, coverage)
+            for vrank, (ev_id, sim) in enumerate(vec_hits, start=1):
+                vec_scores[ev_id] = sim
+                event_rrf[ev_id] = event_rrf.get(ev_id, 0.0) + (cov_weight / (_RRF_K + vrank))
+
+        merged_ids = [
             ev_id
             for ev_id, _ in sorted(event_rrf.items(), key=lambda kv: kv[1], reverse=True)[
                 :_LEXICAL_BUCKET_LIMIT
@@ -1083,7 +1263,7 @@ class SqliteMuninRuntime:
         ]
 
         # Bucket 2: Reserved Same-Repo Recency bucket (only items overlapping query tokens)
-        candidate_ids: list[str] = list(lexical_ids)
+        candidate_ids: list[str] = list(merged_ids)
         candidate_set = set(candidate_ids)
         if req.repo_scope is not None and all_query_tokens:
             recency_sql = (
@@ -1141,6 +1321,13 @@ class SqliteMuninRuntime:
         ).fetchall()
         row_by_id = {str(r["event_id"]): r for r in raw_rows}
 
+        exact_symbols: set[str] = set()
+        for q in non_empty_queries:
+            for m in _EXACT_SYMBOL_RE.finditer(q):
+                tok = m.group(0).strip(".,:;()[]{}\"'").lower()
+                if len(tok) >= 3:
+                    exact_symbols.add(tok)
+
         scored: list[tuple[float, sqlite3.Row, ClaimStatus, str | None, str | None]] = []
         for ev_id in candidate_ids:
             raw_row = row_by_id.get(ev_id)
@@ -1153,18 +1340,26 @@ class SqliteMuninRuntime:
             if status == "revoked":
                 continue
 
+            raw_text_lower = str(raw_row["text"]).lower()
             doc_tokens = set(normalize_search_text(str(raw_row["text"])).split())
             overlap = (
                 len(doc_tokens & all_query_tokens) / max(1, len(all_query_tokens))
                 if all_query_tokens
                 else 0.0
             )
+            # Exact-Lane preservation: literal code/symbol matches (e.g. authz-svc, 429, prc_v2)
+            # get an explicit floor boost so semantic neighbors never displace exact matches.
+            exact_hits = sum(1 for sym in exact_symbols if sym in raw_text_lower)
+            exact_bonus = 0.45 * (exact_hits / len(exact_symbols)) if exact_symbols else 0.0
+            vec_bonus = 0.25 * vec_scores.get(ev_id, 0.0)
             trust_val = cast(Trust, str(raw_row["trust"]))
             trust_bonus = TRUST_RANK[trust_val] / 3.0
             status_penalty = 0.25 if status == "deprecated" else 0.0
             final_score = (
                 event_rrf.get(ev_id, 0.0) * 10.0
                 + 0.35 * overlap
+                + exact_bonus
+                + vec_bonus
                 + 0.10 * trust_bonus
                 - status_penalty
             )
@@ -1428,8 +1623,12 @@ class SqliteMuninRuntime:
             f"UPDATE claim_sources SET claim_status = 'revoked' WHERE event_id IN ({placeholders}) OR claim_id = ?;",  # noqa: S608
             [*all_targets, target_id],
         )
-        # Cascade-invalidate any derived session_summaries referencing target_id or revoked events
-        # so revoked content can never leak through coarse summaries or sessions_fts.
+        self._conn.execute(
+            f"DELETE FROM events_vec WHERE event_id IN ({placeholders});",  # noqa: S608
+            all_targets,
+        )
+        # Cascade-invalidate any derived session_summaries + sessions_vec referencing target_id or revoked events
+        # so revoked content can never leak through coarse summaries, sessions_fts, or vector search.
         target_set = set(all_targets)
         summary_rows = self._conn.execute(
             "SELECT session_id, repo_scope, source_event_ids FROM session_summaries;"
@@ -1444,6 +1643,10 @@ class SqliteMuninRuntime:
             if sid == target_id or (isinstance(src_ids, list) and any(str(x) in target_set for x in src_ids)):
                 self._conn.execute(
                     "DELETE FROM session_summaries WHERE session_id = ? AND repo_scope = ?;",
+                    (sid, scope),
+                )
+                self._conn.execute(
+                    "DELETE FROM sessions_vec WHERE session_id = ? AND repo_scope = ?;",
                     (sid, scope),
                 )
         self._conn.commit()
@@ -1631,6 +1834,8 @@ class SqliteMuninRuntime:
             self._conn.execute("DELETE FROM raw_events;")
             self._conn.execute("DELETE FROM claim_sources;")
             self._conn.execute("DELETE FROM session_summaries;")
+            self._conn.execute("DELETE FROM events_vec;")
+            self._conn.execute("DELETE FROM sessions_vec;")
 
             for chunk_path in sorted(raw_dir.rglob("*.jsonl")):
                 if not chunk_path.is_file():

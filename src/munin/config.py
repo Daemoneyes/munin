@@ -11,6 +11,7 @@ API keys are NEVER required in plaintext inside `config.toml`: prefer `api_key_f
 
 from __future__ import annotations
 
+import hashlib
 import os
 import tomllib
 from dataclasses import dataclass
@@ -62,12 +63,68 @@ class LLMEndpointConfig:
 
 
 @dataclass(frozen=True, slots=True)
+class EmbeddingConfig:
+    """Optional local/OpenAI-compatible `/v1/embeddings` settings (OFF by default)."""
+
+    enabled: bool = False
+    base_url: str = "http://127.0.0.1:11435/v1"
+    model: str = "mlx-community/embeddinggemma-300m-bf16"
+    dimensions: int = 512
+    query_prefix: str = "task: search result | query: "
+    doc_prefix: str = "title: none | text: "
+    api_key_env: str | None = None
+    api_key_file: str | None = None
+    allow_remote: bool = False
+    query_timeout_seconds: float = 1.5
+    index_timeout_seconds: float = 30.0
+    batch_size: int = 32
+    max_chunk_chars: int = 2400
+    min_similarity: float = 0.28
+
+    def __post_init__(self) -> None:
+        if self.enabled:
+            if not self.base_url.strip():
+                raise ValueError("Enabled embedding config requires non-empty base_url")
+            if not self.model.strip():
+                raise ValueError("Enabled embedding config requires non-empty model")
+        if not (64 <= self.dimensions <= 4096):
+            raise ValueError("embedding dimensions must be between 64 and 4096")
+        if self.query_timeout_seconds <= 0 or self.index_timeout_seconds <= 0:
+            raise ValueError("embedding timeouts must be > 0")
+        if self.batch_size < 1:
+            raise ValueError("embedding batch_size must be >= 1")
+        if self.max_chunk_chars < 256:
+            raise ValueError("embedding max_chunk_chars must be >= 256")
+
+    def resolve_api_key(self) -> str | None:
+        if self.api_key_env:
+            val = os.environ.get(self.api_key_env, "").strip()
+            if val:
+                return val
+        if self.api_key_file:
+            key_path = Path(self.api_key_file).expanduser()
+            if key_path.is_file():
+                val = key_path.read_text(encoding="utf-8").strip()
+                if val:
+                    return val
+        return None
+
+    def profile_hash(self) -> str:
+        """Deterministic hash of every setting that affects stored vector semantics."""
+        payload = (
+            f"{self.model}|{self.dimensions}|{self.doc_prefix}|{self.max_chunk_chars}"
+        ).encode()
+        return hashlib.sha256(payload).hexdigest()[:16]
+
+
+@dataclass(frozen=True, slots=True)
 class MuninConfig:
     """Top-level Munin runtime configuration loaded from `config.toml`."""
 
     distiller: LLMEndpointConfig = LLMEndpointConfig()
     decision: LLMEndpointConfig = LLMEndpointConfig()
     writer: LLMEndpointConfig = LLMEndpointConfig()
+    embedding: EmbeddingConfig = EmbeddingConfig()
 
     def effective_writer(self) -> LLMEndpointConfig:
         """Return explicit `[writer]` if enabled, else fall back to `[distiller]`."""
@@ -75,6 +132,29 @@ class MuninConfig:
 
 
 DEFAULT_CONFIG = MuninConfig()
+
+
+def _parse_embedding(raw: object) -> EmbeddingConfig:
+    if raw is None:
+        return EmbeddingConfig()
+    if not isinstance(raw, dict):
+        raise TypeError("Embedding config section must be a TOML table")
+    return EmbeddingConfig(
+        enabled=bool(raw.get("enabled", False)),
+        base_url=str(raw.get("base_url", "http://127.0.0.1:11435/v1")).strip().rstrip("/"),
+        model=str(raw.get("model", "mlx-community/embeddinggemma-300m-bf16")).strip(),
+        dimensions=int(raw.get("dimensions", 512)),
+        query_prefix=str(raw.get("query_prefix", "task: search result | query: ")),
+        doc_prefix=str(raw.get("doc_prefix", "title: none | text: ")),
+        api_key_env=str(raw["api_key_env"]).strip() if raw.get("api_key_env") else None,
+        api_key_file=str(raw["api_key_file"]).strip() if raw.get("api_key_file") else None,
+        allow_remote=bool(raw.get("allow_remote", False)),
+        query_timeout_seconds=float(raw.get("query_timeout_seconds", 1.5)),
+        index_timeout_seconds=float(raw.get("index_timeout_seconds", 30.0)),
+        batch_size=int(raw.get("batch_size", 32)),
+        max_chunk_chars=int(raw.get("max_chunk_chars", 2400)),
+        min_similarity=float(raw.get("min_similarity", 0.28)),
+    )
 
 
 def _parse_endpoint(raw: object, *, default_max_tokens: int) -> LLMEndpointConfig:
@@ -123,5 +203,6 @@ def load_config(
                 distiller=_parse_endpoint(data.get("distiller"), default_max_tokens=8192),
                 decision=_parse_endpoint(data.get("decision"), default_max_tokens=64),
                 writer=_parse_endpoint(data.get("writer"), default_max_tokens=512),
+                embedding=_parse_embedding(data.get("embedding")),
             )
     return DEFAULT_CONFIG

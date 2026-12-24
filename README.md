@@ -178,6 +178,81 @@ Optional environment overrides (defaults work out of the box when using `~/.loca
 
 ---
 
+## 7. Optional Local Semantic Embeddings (`[embedding]` — OFF by default)
+
+Munin works out of the box with pure local SQLite FTS5 (`[embedding]` is **disabled by default**). When enabled, `recall` automatically fuses **FTS5 (with Exact-Lane symbol preservation)** + **`events_vec`** + **`sessions_vec`** via weighted RRF inside the same single-file `munin.db` — and fails open to pure FTS5 within `<1.5s` if your local embedding server is offline.
+
+Install the optional `numpy` vector accelerator for sub-10ms scans:
+
+```bash
+uv pip install -e ".[vec]"
+```
+
+### macOS (Apple Silicon — Native MLX, Recommended)
+
+Serve `EmbeddingGemma` natively on Apple Silicon via MLX (OpenAI-compatible `/v1/embeddings`):
+
+```bash
+# Option A: mlx-openai-server (one-liner via uvx)
+uvx mlx-openai-server launch \
+  --model-path mlx-community/embeddinggemma-300m-bf16 \
+  --model-type embeddings \
+  --host 127.0.0.1 --port 11435
+
+# Option B: Ollama on macOS
+ollama pull embeddinggemma
+```
+
+Add `[embedding]` to `<canonical_repo>/config.toml` (or `~/.config/munin/config.toml`):
+
+```toml
+[embedding]
+enabled = true
+base_url = "http://127.0.0.1:11435/v1"          # or http://127.0.0.1:11434/v1 for Ollama
+model = "mlx-community/embeddinggemma-300m-bf16" # or "embeddinggemma" for Ollama
+dimensions = 512                                 # MRL truncation + L2 re-normalization
+query_prefix = "task: search result | query: "
+doc_prefix = "title: none | text: "
+query_timeout_seconds = 1.5
+batch_size = 32
+```
+
+### Windows / Linux (CPU-Only or GPU — Ollama / `llama.cpp`)
+
+Runs comfortably on CPU-only workstations (e.g., 12th-gen Intel i7, 32 GB RAM, no discrete GPU):
+
+```powershell
+# Option A: Ollama (Windows PowerShell / Linux)
+ollama pull embeddinggemma
+# Ollama exposes http://127.0.0.1:11434/v1/embeddings automatically
+
+# Option B: llama.cpp server (Q8_0 GGUF recommended on CPU-only x86_64)
+llama-server -m embeddinggemma-q8_0.gguf --embeddings --host 127.0.0.1 --port 11435 -t 8
+```
+
+```toml
+[embedding]
+enabled = true
+base_url = "http://127.0.0.1:11434/v1"   # Ollama default (or :11435/v1 for llama-server)
+model = "embeddinggemma"
+dimensions = 512
+query_prefix = "task: search result | query: "
+doc_prefix = "title: none | text: "
+query_timeout_seconds = 1.5
+batch_size = 16                          # smaller batch size keeps CPU RAM flat
+```
+
+### Backfill Historical Vectors (Resumable & Bounded)
+
+```bash
+# One-time backfill (newest-first, commits per batch; safe to Ctrl+C and resume)
+uv run munin index-vec --data-dir ~/.local/share/munin --canonical-repo ~/munin-memory --max-seconds 300
+```
+
+Once enabled, nightly `munin sleep` automatically runs incremental `index-vec` after Phase 2 consolidation.
+
+---
+
 ### Verification & Public Benchmarks
 
 See **[BENCHMARKS.md](./BENCHMARKS.md)** for full-scale third-party public benchmark results (full **LongMemEval-S** 500/500, full **LoCoMo** 10 dialogues / 1,540+446 QA, and full **Continual Learning Bench** `schema_drift` 40/40 × 3 arms).

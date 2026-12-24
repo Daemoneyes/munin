@@ -76,9 +76,12 @@ TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
                 "queries": {
                     "type": "array",
                     "items": {"type": "string", "maxLength": _MAX_QUERY_CHARS},
-                    "minItems": 1,
+                    "minItems": 0,
                     "maxItems": _MAX_QUERIES,
-                    "description": "One or more search queries (original terms, symbols, or aliases).",
+                    "description": (
+                        "Search queries (original terms, symbols, or aliases). "
+                        "May be empty [] when browsing by time_from/time_to/session_id."
+                    ),
                 },
                 "repo_scope": {"type": "string", "description": "Optional canonical repo scope filter."},
                 "session_id": {
@@ -359,16 +362,19 @@ def handle_mcp_request(
                     "worktree_root is bound at server startup and not accepted in MCP arguments",
                 )
             raw_queries = args.get("queries")
+            has_browse_filter = any(
+                args.get(k) is not None for k in ("time_from", "time_to", "session_id")
+            )
             if (
                 not isinstance(raw_queries, list)
-                or not raw_queries
+                or (not raw_queries and not has_browse_filter)
                 or len(raw_queries) > _MAX_QUERIES
                 or not all(isinstance(q, str) and len(q) <= _MAX_QUERY_CHARS for q in raw_queries)
             ):
                 return _jsonrpc_error(
                     req_id,
                     -32602,
-                    f"queries must be 1..{_MAX_QUERIES} strings of <= {_MAX_QUERY_CHARS} chars",
+                    f"queries must be 1..{_MAX_QUERIES} strings (or [] when time_from/time_to/session_id is provided)",
                 )
             excl = args.get("exclude_sessions", [])
             if (
