@@ -1,4 +1,4 @@
-"""Zero-dependency stdio MCP server exposing strictly 4 read-only tools: list_topics, read_topic, recall, inspect_raw."""
+"""Zero-dependency stdio MCP server exposing strictly 3 read-only tools: read_topic, recall, inspect_raw."""
 
 from __future__ import annotations
 
@@ -12,13 +12,14 @@ from typing import IO, Any
 
 from munin import __version__
 from munin.contracts import MuninRuntimeProtocol, RecallRequest
-from munin.probe import _scope_matches, parse_okf_frontmatter_meta
+from munin.probe import _scope_matches, parse_okf_frontmatter_meta, render_compact_okf_reference
 from munin.store import SqliteMuninRuntime
 
 _MCP_INSTRUCTIONS = (
-    "Munin provides read-only local coding memory (L0 list_topics -> L1 read_topic/recall -> L2 inspect_raw). "
+    "Munin provides read-only local coding memory (L0/L1 read_topic -> L1 recall -> L2 inspect_raw). "
+    "Call read_topic() with no topic (or 'index') for the L0 topic index, or read_topic(topic) for compact AI claim references. "
     "For cross-session or historical questions, run iterative recall queries with aliases and verify key hits via inspect_raw. "
-    "DRIFT RULE: Treat OKF Wiki pages and recalled snippets as historical leads, NOT live ground truth. "
+    "DRIFT RULE: Treat OKF references and recalled snippets as historical leads, NOT live ground truth. "
     "Always verify file paths, symbols, SQL schemas, and configs against the current codebase/environment before acting."
 )
 
@@ -34,32 +35,31 @@ _MAX_FRAME_BYTES = 1_048_576  # 1 MiB per JSON-RPC frame
 
 TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
     {
-        "name": "list_topics",
-        "description": (
-            "Read-only L0 progressive memory index: returns the compact OKF v0.3 Root MOC "
-            "(okf/index.md) listing all canonical topics, claim counts, and 1-line summaries."
-        ),
-        "inputSchema": {
-            "type": "object",
-            "properties": {},
-            "additionalProperties": False,
-        },
-    },
-    {
         "name": "read_topic",
         "description": (
-            "Read-only L1 progressive concept page reader: returns the Obsidian OKF v0.3 page "
-            "(YAML provenance index + human Wiki) for a given topic slug (e.g. 'tern' or 'munin/design')."
+            "Read-only L0/L1 progressive OKF reader: omit `topic` (or pass 'index') to list all "
+            "canonical topics (okf/index.md); pass a topic slug (e.g. 'tern' or 'munin/design') "
+            "for a compact 1-line-per-claim AI reference with event_id pointers."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "topic": {
                     "type": "string",
-                    "description": "Topic slug (e.g. 'tern', 'omp', 'munin', or 'munin/design').",
+                    "description": "Optional topic slug (omit or 'index' for L0 topic directory).",
+                },
+                "include_wiki": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "If true, also append the human-readable Obsidian Wiki body.",
+                },
+                "max_tokens": {
+                    "type": "integer",
+                    "default": 1800,
+                    "minimum": _MIN_TOKENS,
+                    "maximum": _MAX_TOKENS,
                 },
             },
-            "required": ["topic"],
             "additionalProperties": False,
         },
     },
@@ -276,57 +276,48 @@ def handle_mcp_request(
                     payload_meta["stale_warnings"] = stale_warnings
                 runtime.record_telemetry("mcp_call", payload_meta, repo_scope=bound_repo_scope)
 
-        if name == "list_topics":
-            _log_mcp("list_topics")
-            if bound_canonical_repo is None:
-                return _jsonrpc_result(
-                    req_id,
-                    {
-                        "content": [{"type": "text", "text": "No canonical OKF repository bound."}],
-                        "isError": False,
-                    },
-                )
-            idx_path = _resolve_okf_page(bound_canonical_repo, "index")
-            if idx_path is None:
-                return _jsonrpc_result(
-                    req_id,
-                    {
-                        "content": [{"type": "text", "text": "No OKF topics generated yet."}],
-                        "isError": False,
-                    },
-                )
-            return _jsonrpc_result(
-                req_id,
-                {
-                    "content": [{"type": "text", "text": idx_path.read_text(encoding="utf-8")}],
-                    "isError": False,
-                },
-            )
-
         if name == "read_topic":
-            topic_arg = args.get("topic")
-            if not isinstance(topic_arg, str) or not topic_arg.strip():
-                return _jsonrpc_error(req_id, -32602, "topic must be a non-empty string")
+            raw_topic = args.get("topic")
+            if raw_topic is not None and not isinstance(raw_topic, str):
+                return _jsonrpc_error(req_id, -32602, "topic must be a string")
+            topic_arg = (raw_topic or "").strip() or "index"
+            try:
+                include_wiki = _parse_bool(args, "include_wiki", default=False)
+                max_toks = _parse_bounded_int(
+                    args, "max_tokens", default=1800, lo=_MIN_TOKENS, hi=_MAX_TOKENS
+                )
+            except (TypeError, ValueError) as exc:
+                return _jsonrpc_error(req_id, -32602, str(exc))
+
             if bound_canonical_repo is None:
                 return _jsonrpc_result(
                     req_id,
                     {
                         "content": [{"type": "text", "text": "No canonical OKF repository bound."}],
-                        "isError": True,
+                        "isError": topic_arg != "index",
                     },
                 )
             page_path = _resolve_okf_page(bound_canonical_repo, topic_arg)
             if page_path is None:
+                msg = (
+                    "No OKF topics generated yet."
+                    if topic_arg == "index"
+                    else f"Topic not found: {topic_arg!r}"
+                )
                 return _jsonrpc_result(
                     req_id,
                     {
-                        "content": [{"type": "text", "text": f"Topic not found: {topic_arg!r}"}],
-                        "isError": True,
+                        "content": [{"type": "text", "text": msg}],
+                        "isError": topic_arg != "index",
                     },
                 )
             raw_md = page_path.read_text(encoding="utf-8")
-            updated_at, claim_count, repo_tags = parse_okf_frontmatter_meta(raw_md)
-            if bound_repo_scope is not None and not _scope_matches(bound_repo_scope, repo_tags):
+            _, _, repo_tags = parse_okf_frontmatter_meta(raw_md)
+            if (
+                topic_arg != "index"
+                and bound_repo_scope is not None
+                and not _scope_matches(bound_repo_scope, repo_tags)
+            ):
                 _log_mcp("read_topic", is_error=True, acl_denied=True)
                 return _jsonrpc_result(
                     req_id,
@@ -335,24 +326,23 @@ def handle_mcp_request(
                         "isError": True,
                     },
                 )
-            if isinstance(runtime, SqliteMuninRuntime):
-                tombstones = runtime.load_tombstones(bound_canonical_repo)
-                if tombstones and any(tid in raw_md for tid in tombstones):
-                    filtered_lines = [
-                        ln
-                        for ln in raw_md.splitlines()
-                        if not any(tid in ln for tid in tombstones)
-                    ]
-                    raw_md = "\n".join(filtered_lines) + "\n"
-            banner = (
-                f"<!-- munin: topic={topic_arg.strip()} updated_at={updated_at} claims={claim_count} | "
-                "HISTORICAL SUMMARY: verify against current code/DB before acting -->\n"
+            tombstones = (
+                runtime.load_tombstones(bound_canonical_repo)
+                if isinstance(runtime, SqliteMuninRuntime)
+                else set()
+            )
+            rendered = render_compact_okf_reference(
+                raw_md,
+                topic=topic_arg,
+                tombstones=tombstones,
+                include_wiki=include_wiki,
+                max_tokens=max_toks,
             )
             _log_mcp("read_topic")
             return _jsonrpc_result(
                 req_id,
                 {
-                    "content": [{"type": "text", "text": banner + raw_md}],
+                    "content": [{"type": "text", "text": rendered}],
                     "isError": False,
                 },
             )

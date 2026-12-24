@@ -290,6 +290,7 @@ def test_read_topic_enforces_repo_scope_acl_and_tombstones(tmp_path: Path) -> No
         assert allowed is not None
         assert allowed["result"]["isError"] is False
         assert "clm_1" not in allowed["result"]["content"][0]["text"]
+        assert "Raised Envoy RL to 1200 req/s" not in allowed["result"]["content"][0]["text"]
     finally:
         rt.close()
 

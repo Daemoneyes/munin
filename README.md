@@ -21,7 +21,7 @@ Munin starts from **five contrasting engineering principles**:
    - `low` (`external_untrusted`): quarantined from active OKF memory—can never trigger `SUPERSEDE` or `PROCEDURE`.
    - `medium` (`assistant`, `tool_local`): can never override `user_direct` (`high`) decisions; `tool_local` stays in Layer 1 raw evidence by default so raw terminal noise (`ls`, `ps`, stack traces) never pollutes long-term memory.
 4. **Topic-First, xMemory-Style Adaptive Obsidian Wiki (OKF v0.3)**: Session `cwd` is often misleading (developers discuss multiple tools/projects inside one terminal). Munin clusters memory by coarse canonical **topics** maintained automatically in `manifests/topics.json` (`repo` becomes an optional `repo_tags` filter). Small topics live as clean single files (`okf/tern.md`); once a topic grows to `>= 30` active claims, sleep consolidation automatically triggers a two-level `SPLIT` (`okf/<topic>/index.md` + `okf/<topic>/<subtopic>.md`) with Obsidian `[[wikilinks]]`, `tags:`, and a root `okf/index.md` Map of Content.
-5. **AI-Top / Human-Bottom Split + Progressive MCP (`L0 → L1 → L2`)**: Every OKF v0.3 Markdown file puts machine provenance (`claims:` with `claim_id`, `source_event_id`, verbatim `evidence_quote`, `precondition`, `superseded_by`) in YAML frontmatter for AI indexing and raw-log tracing, and clean human-authored prose/runbooks below for Obsidian browsing. The stdio MCP server exposes **strictly read-only** progressive tools: `list_topics` (L0) → `read_topic` / `recall` (L1) → `inspect_raw` (L2).
+5. **AI-Top / Human-Bottom Split + Progressive MCP (`L0 → L1 → L2`)**: Every OKF v0.3 Markdown file puts machine provenance (`claims:` with `claim_id`, `source_event_id`, verbatim `evidence_quote`, `precondition`, `superseded_by`) in YAML frontmatter for AI indexing and raw-log tracing, and clean human-authored prose/runbooks below for Obsidian browsing. The stdio MCP server exposes **strictly 3 read-only** progressive tools: `read_topic` (L0 index when omitted; compact 1-line-per-claim AI reference when given a slug) → `recall` (L1) → `inspect_raw` (L2).
 
 ---
 
@@ -39,7 +39,7 @@ flowchart TB
 
   subgraph MCP["Agent Runtime · Strictly Read-Only Progressive MCP"]
     direction TB
-    Q["Coding Agent"] -->|"L0: list_topics()"| L0["okf/index.md (Root MOC)"]
+    Q["Coding Agent"] -->|"L0: read_topic()"| L0["okf/index.md (Root MOC)"]
     Q -->|"L1: recall(queries, time_from/to)"| R1["SQLite FTS5 (okf ∪ raw_turn)\nBM25 + coverage + centered snippet\n+ supersede collapse + git stale warning"]
     L0 -->|"L1: read_topic(topic)"| L1["okf/<topic>.md (YAML index + Human Wiki)"]
     L1 -->|"L2: inspect_raw(event_id)"| L2["Exact raw turn + surrounding context"]
@@ -60,7 +60,7 @@ Munin's architecture and verifier gates are directly informed by the following r
 | Topic | Paper / Reference | Concrete Design Takeaway in Munin |
 |---|---|---|
 | **Bitter Lesson & Raw-Log Agentic Search** | [*The bitter lesson for agent memory*](https://hatchery.build/blog/the-bitter-lesson-for-agent-memory) (Arjun Kumar / Hatchery, Dec 2026); [*MemoryTax: The Bitter Lesson of Agent Memory*](https://arxiv.org/abs/2610.29823) (Zedong Peng, Oct 2026) | Core motivation for Munin's raw-first immutable event log + SQLite FTS5 closed-loop retrieval: *"a stronger reader does not recover what a weaker writer left out."* OKF Wiki serves only as a derived cache / information scent over raw logs, never replacing `inspect_raw`. |
-| **Hierarchical Memory & Top-Down Retrieval** | *xMemory: Beyond RAG for Agent Memory: Retrieval by Decoupling and Aggregation* (Hu et al., NeurIPS 2026, `arXiv:2602.02007`) | Directly inspired Munin's four-level hierarchy (raw messages → session episodes → atomic semantic claims → canonical topic pages/hubs), adaptive two-level `SPLIT` at `>=30` claims to control redundancy, and top-down progressive MCP retrieval (`list_topics` L0 → `read_topic` L1 → `inspect_raw` L2). |
+| **Hierarchical Memory & Top-Down Retrieval** | *xMemory: Beyond RAG for Agent Memory: Retrieval by Decoupling and Aggregation* (Hu et al., NeurIPS 2026, `arXiv:2602.02007`) | Directly inspired Munin's four-level hierarchy (raw messages → session episodes → atomic semantic claims → canonical topic pages/hubs), adaptive two-level `SPLIT` at `>=30` claims to control redundancy, and top-down progressive MCP retrieval (`read_topic()` L0 → `read_topic(slug)` compact AI ref L1 → `inspect_raw` L2). |
 | **Iterative Agent Search** | *ReFind* (`arXiv:2608.12888`, Table 4) | Multi-query iterative lexical search with session deduplication beats single-shot retrieval; `recall` supports multi-query, time bounds, seen-session exclusion, and pagination. |
 | **Memory Echo Loops** | *Memory Echo* (`arXiv:2610.17763`) | Recalled memory echoed back into transcripts causes self-reinforcing hallucination loops; `munin_echo` (`trust="none"`) is dropped at ingest, FTS5, extraction, and consolidation. |
 | **Consolidation Risk & Gaming** | `arXiv:2605.12978`; `arXiv:2609.33013` | Naive append-only/LLM consolidation can degrade accuracy vs. raw trajectories, and "never promote" games governance metrics; Munin tracks `ignore_rate_alert` (>85%) and verifies sleep consolidation against paired non-inferiority gates. |
@@ -148,7 +148,7 @@ uv run munin sleep \
 
 Munin integrates with **OMP** through **two thin, complementary layers** (and shares the exact same `munin mcp` / `munin l0-index` / `munin probe` core with other IDEs such as OpenCode, VS Code / Copilot, and Claude Code):
 
-1. **Read-Only MCP (`~/.omp/agent/mcp.json`)** — exposes `list_topics` (L0), `read_topic` / `recall` (L1), and `inspect_raw` (L2). The host agent runs multi-turn retrieval directly and verifies recalled leads against live code/DB state.
+1. **Read-Only MCP (`~/.omp/agent/mcp.json`)** — exposes strictly 3 tools: `read_topic` (L0 index / compact L1 AI claim reference), `recall` (L1), and `inspect_raw` (L2). The host agent runs multi-turn retrieval directly and verifies recalled leads against live code/DB state.
 2. **Thin OMP Extension (`~/.omp/agent/extensions/munin-connector/index.ts`)** — zero concrete fact injection:
    - **Session start**: runs `munin l0-index` to surface a `<=200`-token topic directory card.
    - **Every user turn (`before_agent_start`)**: pipes `{prompt, repo_scope}` via `stdin` (never `argv`) to `munin probe`, which runs `<5ms` local FTS5 pre-filtering + your `[decision]` classifier (`config.toml`, default timeout `1.5s` for cross-region internal servers) and injects `<=120`-token **navigation pointers** (`topic` / date / `event_id`) **only** when approved.

@@ -95,6 +95,86 @@ def parse_okf_frontmatter_meta(md_text: str) -> tuple[str, int, tuple[str, ...]]
     return (updated_at, claim_count, tuple(repo_tags))
 
 
+def _extract_yaml_field(block: str, key: str) -> str:
+    m = re.search(rf'^\s*(?:-\s+)?{re.escape(key)}:\s*"?([^\n"]+)"?', block, re.MULTILINE)
+    return m.group(1).strip().strip('"') if m else ""
+
+
+def render_compact_okf_reference(
+    raw_md: str,
+    *,
+    topic: str,
+    tombstones: set[str] | None = None,
+    include_wiki: bool = False,
+    max_tokens: int = 1800,
+) -> str:
+    """Render OKF v0.3 page as a compact 1-line-per-claim AI reference (zero disk migration).
+
+    Preserves on-disk AI-Top YAML + Human-Bottom Obsidian Wiki untouched while cutting MCP
+    prompt tokens by ~75-85%. Falls back to Markdown body for hub/MOC pages without `claims:`.
+    """
+    tomb = tombstones or set()
+    updated_at, claim_count, _ = parse_okf_frontmatter_meta(raw_md)
+    banner = (
+        f"<!-- munin: topic={topic.strip()} updated_at={updated_at} claims={claim_count} | "
+        "HISTORICAL SUMMARY: verify against current code/DB before acting -->"
+    )
+
+    m = _FRONTMATTER_RE.match(raw_md)
+    fm = m.group(1) if m else ""
+    wiki_body = raw_md[m.end() :].strip() if m else raw_md.strip()
+    if tomb and wiki_body:
+        wiki_body = "\n".join(
+            ln for ln in wiki_body.splitlines() if not any(tid in ln for tid in tomb)
+        ).strip()
+
+    claim_lines: list[str] = []
+    claims_idx = fm.find("claims:")
+    if claims_idx != -1:
+        claims_section = fm[claims_idx + len("claims:") :]
+        blocks = re.split(r"\n(?=\s*-\s+claim_id:)", claims_section)
+        for blk in blocks:
+            if "claim_id:" not in blk:
+                continue
+            cid = _extract_yaml_field(blk, "claim_id")
+            eid = _extract_yaml_field(blk, "source_event_id")
+            if (cid and cid in tomb) or (eid and eid in tomb):
+                continue
+            status = _extract_yaml_field(blk, "status") or "active"
+            if status in ("revoked", "deprecated"):
+                continue
+            kind = _extract_yaml_field(blk, "kind") or "fact"
+            trust = _extract_yaml_field(blk, "trust") or "medium"
+            sup_cnt = _extract_yaml_field(blk, "supporting_event_count") or "1"
+            summary = _extract_yaml_field(blk, "summary")
+            quote = _extract_yaml_field(blk, "evidence_quote")
+            text_val = summary or quote
+            if not text_val:
+                continue
+            comp_m = re.search(r'component:\s*"?([^"\n,}]+)"?', blk)
+            comp = comp_m.group(1).strip().strip('"') if comp_m else ""
+            comp_part = f" ({comp})" if comp else ""
+            eid_part = f" | event_id: {eid}" if eid else ""
+            claim_lines.append(
+                f"- [{kind}|{trust}|x{sup_cnt}]{comp_part} {text_val}{eid_part}"
+            )
+
+    parts: list[str] = [banner]
+    if claim_lines:
+        parts.append("\n".join(claim_lines))
+        if include_wiki and wiki_body:
+            parts.append("---\n" + wiki_body)
+    elif wiki_body:
+        parts.append(wiki_body)
+
+    rendered = "\n".join(parts)
+    # Approximate token cap (~4 chars/token for ASCII, ~1 char/token for CJK; conservative 3.5x)
+    max_chars = max(256, int(max_tokens * 3.5))
+    if len(rendered) > max_chars:
+        rendered = rendered[:max_chars].rstrip() + "\n...[truncated to max_tokens]"
+    return rendered
+
+
 def _scan_okf_topics(canonical_repo_root: Path) -> list[TopicMeta]:
     okf_dir = (canonical_repo_root / "okf").resolve()
     if not okf_dir.is_dir():

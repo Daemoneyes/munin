@@ -83,10 +83,10 @@ def test_mcp_server_exposes_strictly_two_readonly_tools_and_serves_recall_and_in
     assert responses[0]["id"] == 1
     assert responses[0]["result"]["serverInfo"]["name"] == "munin"
 
-    # id=2 tools/list: strictly 4 read-only tools (list_topics, read_topic, recall, inspect_raw)
+    # id=2 tools/list: strictly 3 read-only tools (read_topic, recall, inspect_raw)
     tools = responses[1]["result"]["tools"]
-    assert {t["name"] for t in tools} == {"list_topics", "read_topic", "recall", "inspect_raw"}
-    assert len(tools) == 4
+    assert {t["name"] for t in tools} == {"read_topic", "recall", "inspect_raw"}
+    assert len(tools) == 3
 
     # id=3 recall
     recall_payload = json.loads(responses[2]["result"]["content"][0]["text"])
@@ -127,25 +127,41 @@ def test_cli_recall_reads_json_from_stdin_and_never_takes_query_in_argv(
     assert any(h["event_id"] == ev.event_id for h in out["hits"])
 
 
-def test_mcp_progressive_list_topics_read_topic_and_traversal_block(tmp_path: Path) -> None:
+def test_mcp_progressive_read_topic_compact_ai_ref_and_traversal_block(tmp_path: Path) -> None:
     rt = create_runtime(tmp_path / "state")
     canon = tmp_path / "canon"
     okf = canon / "okf"
     okf.mkdir(parents=True)
     (okf / "index.md").write_text("# Index\n- [[tern]]\n", encoding="utf-8")
-    (okf / "tern.md").write_text("# tern\nRemote host 10.0.0.10.\n", encoding="utf-8")
+    (okf / "tern.md").write_text(
+        '---\nupdated_at: "2026-12-23T00:00:00Z"\nclaims:\n'
+        '  - claim_id: "clm_t1"\n    status: "active"\n    kind: "fact"\n    trust: "high"\n'
+        '    supporting_event_count: 2\n    source_event_id: "sha256:aaa111"\n'
+        '    summary: "Remote host is 10.0.0.10"\n    precondition: {env: "lab", component: "ssh"}\n'
+        "---\n# tern\nHUMAN_PROSE_ONLY_SECTION\n",
+        encoding="utf-8",
+    )
     (canon / "secret.md").write_text("TOP SECRET", encoding="utf-8")
 
     reqs = [
-        {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "list_topics", "arguments": {}}},
+        {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "read_topic", "arguments": {}}},
         {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "read_topic", "arguments": {"topic": "tern"}}},
-        {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "read_topic", "arguments": {"topic": "../secret"}}},
+        {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "read_topic", "arguments": {"topic": "tern", "include_wiki": True}}},
+        {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "read_topic", "arguments": {"topic": "../secret"}}},
     ]
     in_buf = io.StringIO("\n".join(json.dumps(r) for r in reqs) + "\n")
     out_buf = io.StringIO()
     assert serve_stdio(rt, bound_canonical_repo=canon, in_stream=in_buf, out_stream=out_buf) == 0
     resps = [json.loads(ln) for ln in out_buf.getvalue().splitlines() if ln.strip()]
+    # id=1: omitted topic -> L0 Root MOC
     assert "[[tern]]" in resps[0]["result"]["content"][0]["text"]
-    assert "10.0.0.10" in resps[1]["result"]["content"][0]["text"]
-    assert resps[2]["result"]["isError"] is True
-    assert "TOP SECRET" not in resps[2]["result"]["content"][0]["text"]
+    # id=2: default compact AI reference (omits human prose & verbose YAML keys)
+    compact_txt = resps[1]["result"]["content"][0]["text"]
+    assert "[fact|high|x2] (ssh) Remote host is 10.0.0.10 | event_id: sha256:aaa111" in compact_txt
+    assert "HUMAN_PROSE_ONLY_SECTION" not in compact_txt
+    assert "supporting_event_count" not in compact_txt
+    # id=3: include_wiki=True appends human prose
+    assert "HUMAN_PROSE_ONLY_SECTION" in resps[2]["result"]["content"][0]["text"]
+    # id=4: traversal blocked
+    assert resps[3]["result"]["isError"] is True
+    assert "TOP SECRET" not in resps[3]["result"]["content"][0]["text"]
