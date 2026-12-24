@@ -23,7 +23,7 @@ Munin 从 **5 条克制而硬核的工程原则** 出发：
 4. **Topic-First + 类 xMemory 自适应分层 Obsidian Wiki（OKF v0.3）**：会话启动目录 `cwd` 经常和实际讨论内容无关。Munin 通过自维护主题词表 `manifests/topics.json` 按粗粒度语义 `topic` 聚类（仓库路径退居可选 `repo_tags`）：
    - 小主题（Active Claims < 30）保持洁净单页 `okf/<topic>.md`；
    - 大主题（≥ 30 条）在睡眠阶段自动触发两级 `SPLIT`（`okf/<topic>/index.md` + `okf/<topic>/<subtopic>.md`），上限两层目录，辅以 Obsidian `[[wikilinks]]`、`tags:` 与根总目录 `okf/index.md`。
-5. **上层 AI 读、下层人读 + 只读渐进式 MCP（`L0 → L1 → L2`）**：每张 OKF v0.3 文档上半部分是完整的机器 YAML 索引（`claim_id`、`source_event_id`、原语言逐字 `evidence_quote`、`precondition`、`superseded_by`），下半部分是清爽的人读概念 Wiki。MCP 严格只读，按 `list_topics`（L0）→ `read_topic` / `recall`（L1）→ `inspect_raw`（L2）渐进加载。
+5. **上层 AI 读、下层人读 + 极简 3 工具只读 MCP（`L0 → L1 → L2`）**：每张 OKF v0.3 文档上半部分是完整的机器 YAML 索引（`claim_id`、`source_event_id`、原语言逐字 `evidence_quote`、`precondition`、`superseded_by`），下半部分是清爽的人读概念 Wiki（磁盘文件原样不变）。MCP 严格只暴露 3 个只读工具：`read_topic`（无参看 L0 目录，带参返回紧凑 1 行 1 条 AI Reference）→ `recall`（L1）→ `inspect_raw`（L2）。
 
 ---
 
@@ -41,7 +41,7 @@ flowchart TB
 
   subgraph MCP["对话运行时 · 严格只读渐进加载 MCP"]
     direction TB
-    Q["Coding Agent"] -->|"L0: list_topics()"| L0["okf/index.md（根 MOC 总目录）"]
+    Q["Coding Agent"] -->|"L0: read_topic()"| L0["okf/index.md（根 MOC 总目录）"]
     Q -->|"L1: recall(queries, time_from/to)"| R1["SQLite FTS5 (okf ∪ raw_turn)\nBM25 + 覆盖度 + 关键词居中窗口\n+ 自动折叠已 SUPERSEDE 旧结论 + Git 过期告警"]
     L0 -->|"L1: read_topic(topic)"| L1["okf/<topic>.md（上层 YAML + 下层人读 Wiki）"]
     L1 -->|"L2: inspect_raw(event_id)"| L2["精确原始对话轮次 + 前后上下文"]
@@ -62,7 +62,7 @@ Munin 的核心架构取舍与 Verifier 闸门均来自以下文献与公开基�
 | 主题 | 论文 / 参考来源 | 在 Munin 中的具体落地 |
 |---|---|---|
 | **Bitter Lesson 与原始日志闭环检索** | [*The bitter lesson for agent memory*](https://hatchery.build/blog/the-bitter-lesson-for-agent-memory)（Arjun Kumar / Hatchery, 2026-12）；[*MemoryTax: The Bitter Lesson of Agent Memory*](https://arxiv.org/abs/2610.29823)（Zedong Peng, 2026-10） | Munin 的核心思想源头：*“再强的阅读模型也找不回弱写入模型漏掉的信息”*——必须保留不可变原始事件日志 + SQLite FTS5 闭环检索，把压缩推迟到查询时；OKF Wiki 仅作为原始日志之上的派生缓存与信息气味，绝不替代 `inspect_raw`。 |
-| **分层记忆与自顶向下检索** | *xMemory: Beyond RAG for Agent Memory: Retrieval by Decoupling and Aggregation*（Hu et al., NeurIPS 2026, `arXiv:2602.02007`） | 直接启发了 Munin 的四层记忆层次（原始消息 → 会话片段 → 原子语义 Claim → 规范主题页/Hub）、≥30 条自适应两级 `SPLIT` 去冗余机制、以及自顶向下渐进式 MCP 检索（`list_topics` L0 → `read_topic` L1 → `inspect_raw` L2）。 |
+| **分层记忆与自顶向下检索** | *xMemory: Beyond RAG for Agent Memory: Retrieval by Decoupling and Aggregation*（Hu et al., NeurIPS 2026, `arXiv:2602.02007`） | 直接启发了 Munin 的四层记忆层次（原始消息 → 会话片段 → 原子语义 Claim → 规范主题页/Hub）、≥30 条自适应两级 `SPLIT` 去冗余机制、以及自顶向下渐进式 MCP 检索（`read_topic()` L0 → `read_topic(slug)` 紧凑 AI 索引 L1 → `inspect_raw` L2）。 |
 | **多轮 Agent 迭代检索** | *ReFind*（`arXiv:2608.12888`, Table 4） | 证明多轮迭代词法检索 + 会话去重显著优于单轮检索；`recall` 原生支持多 query、时间窗、已看会话排除与分页。 |
 | **记忆回声循环污染** | *Memory Echo*（`arXiv:2610.17763`） | 记忆系统自身输出被二次摄入会放大幻觉；`munin_echo`（`trust="none"`）在摄入、FTS5、提取、合并四层全链路拦截。 |
 | **睡眠合并退化与刷分风险** | `arXiv:2605.12978`；`arXiv:2609.33013` | 盲目合并可能不如原始轨迹，“全部忽略”可骗过治理指标；Munin 监控 `ignore_rate > 85%` 告警，并用配对非劣效统计闸门验收。 |
@@ -150,7 +150,7 @@ uv run munin sleep \
 
 Munin 通过**两层极薄的机制**与 **OMP** 衔接（底层 `munin mcp` / `munin l0-index` / `munin probe` 100% 跨工具通用，未来可直接接入 OpenCode、VS Code / Copilot、Claude Code 共享同一份本地记忆库）：
 
-1. **只读 MCP（`~/.omp/agent/mcp.json`）**：暴露 `list_topics`（L0）、`read_topic` / `recall`（L1）、`inspect_raw`（L2）。多轮迭代查案完全由宿主 Agent 自己执行，读时附带时间戳与“以现网代码为准”的核验提示。
+1. **只读 MCP（`~/.omp/agent/mcp.json`）**：严格暴露 3 个工具：`read_topic`（无参看 L0 目录 / 带参看紧凑 L1 AI Reference）、`recall`（L1）、`inspect_raw`（L2）。多轮迭代查案完全由宿主 Agent 自己执行，读时附带时间戳与“以现网代码为准”的核验提示。
 2. **薄 OMP Extension（`~/.omp/agent/extensions/munin-connector/index.ts`）**：严守“只塞路标、不塞正文结论”：
    - **新会话开场**：调 `munin l0-index` 注入 ≤200 token 的当前仓库 L0 主题目录；
    - **每轮用户输入前（`before_agent_start`）**：通过 `stdin`（绝不走 `argv`）把 `{prompt, repo_scope}` 传给 `munin probe`，先跑 `<5ms` 本地 FTS5 预筛，再经 `config.toml` 里的 `[decision]` 分类器把关（默认超时 `1.5s`，适配跨洲内网服务），**仅在判 `INJECT` 时注入 ≤120 token 路标指针**（主题/日期/`event_id`），无关问题 0 token 静默；

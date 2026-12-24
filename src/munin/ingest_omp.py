@@ -40,11 +40,9 @@ _MUNIN_TOOL_NAMES: frozenset[str] = frozenset(
     {
         "recall",
         "inspect_raw",
-        "list_topics",
         "read_topic",
         "munin_recall",
         "munin_inspect_raw",
-        "munin_list_topics",
         "munin_read_topic",
     }
 )

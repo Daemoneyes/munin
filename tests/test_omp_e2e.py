@@ -224,7 +224,7 @@ console.log(JSON.stringify({{ ok: uncaught === null, uncaught, res: res ?? null 
 
 
 def test_stdio_mcp_subprocess_full_e2e(tmp_path: Path) -> None:
-    """Spawn real `munin mcp` stdio server and run initialize -> list_topics -> read_topic -> recall -> inspect_raw."""
+    """Spawn real `munin mcp` stdio server and run initialize -> read_topic() -> read_topic(slug) -> recall -> inspect_raw."""
     data_dir = tmp_path / "data"
     canon = tmp_path / "canon"
     (canon / "okf").mkdir(parents=True)
@@ -311,7 +311,7 @@ def test_stdio_mcp_subprocess_full_e2e(tmp_path: Path) -> None:
                 "jsonrpc": "2.0",
                 "id": 2,
                 "method": "tools/call",
-                "params": {"name": "list_topics", "arguments": {}},
+                "params": {"name": "read_topic", "arguments": {}},
             }
         )
         assert "Root MOC" in str(r_l0["result"]["content"][0]["text"])  # type: ignore[index]
