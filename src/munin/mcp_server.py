@@ -81,6 +81,10 @@ TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
                     "description": "One or more search queries (original terms, symbols, or aliases).",
                 },
                 "repo_scope": {"type": "string", "description": "Optional canonical repo scope filter."},
+                "session_id": {
+                    "type": "string",
+                    "description": "Optional session ID filter (e.g. from session_leads) to drill into one session.",
+                },
                 "current_session_id": {
                     "type": "string",
                     "description": "Active session ID to exclude from results.",
@@ -396,6 +400,7 @@ def handle_mcp_request(
                 req = RecallRequest(
                     queries=tuple(raw_queries),
                     repo_scope=effective_scope,
+                    session_id=_parse_optional_str(args, "session_id"),
                     current_session_id=_parse_optional_str(args, "current_session_id"),
                     worktree_root=bound_worktree_root,
                     time_from=_parse_optional_str(args, "time_from"),
