@@ -61,7 +61,8 @@ _DISTILLER_SYSTEM_PROMPT = (
     "OUTPUT CONTRACT (STRICT):\n"
     '- Return ONLY a valid JSON object: {"session_summary": "<concise 2-3 sentence English summary of goals, decisions, and outcomes, <= 360 chars>", "claims": [...]}.\n'
     "- `claims` MUST be a JSON array (or [] if nothing is worth remembering).\n"
-    "- `summary`: Clear, concise, self-contained ENGLISH statement (<= 220 chars), preserving exact file paths, IPs, commands, and negation. "
+    "- `summary`: Clear, concise, self-contained ENGLISH statement (<= 220 chars), preserving exact file paths, IPs, commands, negation, "
+    "and explicit subject/owner (which service, component, repo, or person performed or owns the fact — never emit subjectless statements). "
     "Resolve relative dates ('yesterday', 'last Friday', 'two weeks ago', '昨天', '上周') into absolute ISO dates (YYYY-MM-DD) using the entry's `ts`.\n"
     "- `evidence_quote`: BYTE-FOR-BYTE contiguous substring copied directly from the referenced event's text (16..200 chars, original language).\n"
     "  CRITICAL: NEVER paraphrase, NEVER strip markdown (**bold**, `code`), NEVER alter punctuation/quotes/spaces. Prefer a clean contiguous phrase.\n"
