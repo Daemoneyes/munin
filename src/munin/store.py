@@ -1211,6 +1211,12 @@ class SqliteMuninRuntime:
                 ).fetchall()
                 for row in rows:
                     ev_id = str(row["event_id"])
+                    # Prune noisy single-token Stage-3 OR matches (e.g. 'top' in unrelated recipes)
+                    # on multi-term queries once we already have stronger matches.
+                    if weight < 0.8 and len(q_content_tokens) >= 2:
+                        row_toks = set(str(row["search_text"]).split())
+                        if len(row_toks & q_content_tokens) < 2 and len(merged_rows) >= 2:
+                            continue
                     seen_stage_sessions.add(str(row["session_id"]))
                     if ev_id not in merged_rows:
                         merged_rows[ev_id] = (row, weight)
@@ -1470,7 +1476,7 @@ class SqliteMuninRuntime:
             used_tokens += hit_tokens
             consumed += 1
 
-        selected_hits.sort(key=lambda h: (_normalize_utc_ts(h.event_ts), h.event_id))
+        # Preserve relevance rank order (rank=1 first) so top hits are never buried or truncated.
         has_more = (offset + consumed) < len(scored)
         next_cursor = str(offset + consumed) if has_more else None
 
