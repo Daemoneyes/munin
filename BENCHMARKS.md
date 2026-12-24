@@ -49,6 +49,10 @@ Following `AGENTS.md` Section 3 (authentic multi-turn tool-calling session over 
 | `temporal_reasoning` | 0.0% | 10.0% | **70.0%** (7/10) |
 | **OVERALL (`n = 50`)** | **30.0%** | **46.0%** | **70.0% (35/50 · avg `2.20` MCP calls)** |
 
+**Ablation & 4-Bucket Failure Attribution (Full 100-Q Overnight Dream + L0 Run = `59.0%`)**:
+- Adding Turn-1 `l0-index` + `read_topic` over lossy Dream OKF pages **regressed** the exact same 50-Q slice from **`70.0%` → `64.0%`** (`multi_session` dropped `70% → 30%`, avg calls `2.20 → 1.88`) because the agent stopped early after reading lossy OKF summaries.
+- Deterministic 4-bucket replay on all 41 failed questions of the 100-Q run: only **`2/100` (2%)** had gold sessions completely missed by `recall()`; **`20/41` (48.8%)** had ALL gold sessions delivered in context (or abstention) yet failed at the fast Reader (`mai-code-2-flash`); **`11/41` (26.8%)** were routing failures (`calls=0` or `read_topic`-only). This directly motivated cutting default MCP cleanly back to **2 lossless tools (`recall` + `inspect_raw`)** and disabling Turn-1 `l0-index` injection.
+
 ---
 
 ## 2. Full LoCoMo (10 / 10 Conversations, 1,540 Answerable + 446 Adversarial QA)
@@ -66,7 +70,9 @@ Setup: Single-shot `munin recall` (≤2,000 tokens, zero vector DB) + `claude-ha
 | *Separate — Adversarial / Unanswerable (Cat 5)* | *446* | **81.8%** | **81.6%** | `-0.2pt` |
 | *All 5 Categories Combined* | *1,986* | *53.3%* | **54.4%** | **`+1.1pt`** |
 
-**Key Takeaway (Retriever-Only Ablation)**: Calibrating `min_similarity = 0.71` for `EmbeddingGemma 2 BF16` (`512d` MRL) lifts `open_domain` (`+6.3pt`) and `multi_hop` (`+4.6pt`) while keeping adversarial abstention (`81.6%` vs `81.8%`) intact. Multi-hop conversational QA remains bounded in single-shot mode and benefits substantially from multi-turn agentic search.
+**Full-System Multi-Turn MCP Evaluation (`n = 1,983 / 1,986`, `mai-code-2-flash`, 8K Budget, `EmbeddingGemma 2 BF16 @ 0.71`)**:
+- **Standard Cat 1–4 (`n = 1,537`)**: **`62.8%`** (`+17.7pt` over FTS5 1-shot; `multi_hop` `40.8%`, `temporal` `61.8%`, `open_domain` `53.1%`, `single_hop` `71.7%`; avg `2.19` calls).
+- **Failure Attribution (`572` failed Cat 1–4)**: **`160/572` (`28.0%`)** were `read_topic`-only (never called `recall()`; `30.1%` acc vs **`68.4%`** on the `1,287` questions that called `recall()`). Among called-`recall` failures (100-Q exact replay), **`59.0%`** had all gold sessions delivered yet failed at the fast Reader (`mai-code-2-flash`), confirming that removing `read_topic` / `l0-index` from the default AI path is the highest-leverage architecture simplification.
 
 ---
 

@@ -243,7 +243,7 @@ def test_offline_embedder_degrades_gracefully_to_fts(tmp_path: Path) -> None:
 
 def test_time_range_browse_mode_via_mcp_recall_keeps_3_tools(tmp_path: Path) -> None:
     """MCP stays strictly 3 tools and allows queries=[] when browsing by time_from/time_to."""
-    assert [t["name"] for t in TOOL_DEFINITIONS] == ["read_topic", "recall", "inspect_raw"]
+    assert [t["name"] for t in TOOL_DEFINITIONS] == ["recall", "inspect_raw"]
     rt = SqliteMuninRuntime(data_dir=tmp_path / "data")
     try:
         rt.upsert_session_summary(

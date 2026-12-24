@@ -148,10 +148,9 @@ uv run munin sleep \
 
 Munin integrates with **OMP** through **two thin, complementary layers** (and shares the exact same `munin mcp` / `munin l0-index` / `munin probe` core with other IDEs such as OpenCode, VS Code / Copilot, and Claude Code):
 
-1. **Read-Only MCP (`~/.omp/agent/mcp.json`)** — exposes strictly 3 tools: `read_topic` (L0 index / compact L1 AI claim reference), `recall` (L1), and `inspect_raw` (L2). The host agent runs multi-turn retrieval directly and verifies recalled leads against live code/DB state.
-2. **Thin OMP Extension (`~/.omp/agent/extensions/munin-connector/index.ts`)** — zero concrete fact injection:
-   - **Session start**: runs `munin l0-index` to surface a `<=200`-token topic directory card.
-   - **Every user turn (`before_agent_start`)**: pipes `{prompt, repo_scope}` via `stdin` (never `argv`) to `munin probe`, which runs `<5ms` local FTS5 pre-filtering + your `[decision]` classifier (`config.toml`, default timeout `1.5s` for cross-region internal servers) and injects `<=120`-token **navigation pointers** (`topic` / date / `event_id`) **only** when approved.
+1. **Read-Only MCP (`~/.omp/agent/mcp.json`)** — exposes strictly **2 lossless evidence tools**: `recall` (ranked hits + `session_leads` + time-range browse, default `8000` tokens / `8000`-char snippets configurable via `[recall]`) and `inspect_raw` (verbatim surrounding turns). Nightly `okf/*.md` pages remain clean human-readable Obsidian notes without seducing agents into stopping early on lossy summaries.
+2. **Thin OMP Extension (`~/.omp/agent/extensions/munin-connector/index.ts`)** — strictly raw-first, zero concrete fact or Turn-1 wiki injection:
+   - **Every user turn (`before_agent_start`)**: pipes `{prompt, repo_scope}` via `stdin` (never `argv`) to `munin probe`, which runs local FTS5 (and optional `[embedding]`) pre-filtering + your `[decision]` classifier (`config.toml`, default timeout `1.5s`) and injects `<=120`-token **navigation pointers** (`event_id` / date) **only** when approved.
    - **Turn end / shutdown (`agent_end`, `session_shutdown`)**: asynchronously runs single-file `munin ingest-omp --session-file <path>` (zero LLM, `flock`-serialized) so same-day sessions become searchable within seconds.
 
 ### How the Config Files Connect

@@ -161,13 +161,12 @@ console.log(JSON.stringify({{ turn1, turn2Trivial: turn2Trivial ?? null }}));
     assert proc.returncode == 0, f"E2E driver failed: stderr={proc.stderr!r}"
     out = json.loads(proc.stdout.strip().splitlines()[-1])
 
-    assert out["turn1"] is not None, "Expected L0 + Turn Pointers on matching turn after ingest"
+    assert out["turn1"] is not None, "Expected Turn Pointers on matching turn after ingest"
     content = out["turn1"]["message"]["content"]
-    assert "[Munin L0 Memory Index" in content
-    assert "`authz-svc`" in content
+    assert "[Munin L0 Memory Index" not in content
     assert "[Munin Turn Pointers" in content
     assert "sha256:" in content  # real event_id pointer returned
-    # Concrete OKF fact MUST NEVER be injected into L0 or pointer card
+    # Concrete OKF fact MUST NEVER be injected into pointer card
     assert "SECRET_BUCKET_LIMIT_9999" not in content
     # Trivial follow-up prompt on same session -> 0 tokens injected
     assert out["turn2Trivial"] is None
@@ -305,28 +304,6 @@ def test_stdio_mcp_subprocess_full_e2e(tmp_path: Path) -> None:
     try:
         r_init = _rpc({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
         assert "DRIFT RULE" in str(r_init["result"]["instructions"])  # type: ignore[index]
-
-        r_l0 = _rpc(
-            {
-                "jsonrpc": "2.0",
-                "id": 2,
-                "method": "tools/call",
-                "params": {"name": "read_topic", "arguments": {}},
-            }
-        )
-        assert "Root MOC" in str(r_l0["result"]["content"][0]["text"])  # type: ignore[index]
-
-        r_l1 = _rpc(
-            {
-                "jsonrpc": "2.0",
-                "id": 3,
-                "method": "tools/call",
-                "params": {"name": "read_topic", "arguments": {"topic": "demo"}},
-            }
-        )
-        l1_txt = str(r_l1["result"]["content"][0]["text"])  # type: ignore[index]
-        assert "HISTORICAL SUMMARY" in l1_txt
-        assert "updated_at=2026-12-22T02:00:00Z" in l1_txt
 
         r_rec = _rpc(
             {

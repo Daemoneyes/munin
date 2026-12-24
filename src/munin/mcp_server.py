@@ -1,4 +1,4 @@
-"""Zero-dependency stdio MCP server exposing strictly 3 read-only tools: read_topic, recall, inspect_raw."""
+"""Zero-dependency stdio MCP server exposing strictly 2 read-only tools: recall and inspect_raw."""
 
 from __future__ import annotations
 
@@ -12,14 +12,14 @@ from typing import IO, Any
 
 from munin import __version__
 from munin.contracts import MuninRuntimeProtocol, RecallRequest
-from munin.probe import _scope_matches, parse_okf_frontmatter_meta, render_compact_okf_reference
 from munin.store import SqliteMuninRuntime
 
 _MCP_INSTRUCTIONS = (
-    "Munin provides read-only local memory via 3 tools: recall (ranked hits + session_leads over full logs), inspect_raw (verbatim turns), and read_topic (distilled OKF highlight index, NOT the complete log). "
-    "Start historical questions with recall() using 2-3 short keyword/alias queries; use read_topic() for topic overviews, and always fall back to recall() if a detail is missing or requires counting/aggregating across sessions. "
+    "Munin is a lossless local memory evidence engine with strictly 2 read-only tools: "
+    "recall (ranked full-log hits + session_leads + time-range browse) and inspect_raw (verbatim surrounding turns). "
+    "Start historical questions with recall() using 2-3 short keyword/alias queries and verify key hits via inspect_raw(). "
     "MULTI-SESSION RULE: For totals ('how many'), updates ('latest'/'current'), or timeline questions, NEVER stop at the first older hit — "
-    "re-run recall() with exclude_sessions=[seen_ids] or time_from=<last_ts> to verify whether later sessions added or updated facts, and inspect key hits via inspect_raw(). "
+    "re-run recall() with exclude_sessions=[seen_ids], session_id, or time_from=<last_ts> to verify whether later sessions added or updated facts. "
     "DRIFT RULE: Treat recalled memory as historical leads, NOT live ground truth; verify code/configs against the live repo before acting."
 )
 
@@ -34,37 +34,6 @@ _MAX_EXCLUDE_SESSIONS = 500
 _MAX_FRAME_BYTES = 1_048_576  # 1 MiB per JSON-RPC frame
 
 TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
-    {
-        "name": "read_topic",
-        "description": (
-            "Read-only L0/L1 progressive OKF reader: omit `topic` (or pass 'index') to list all "
-            "canonical topics (okf/index.md); pass a topic slug (e.g. 'tern' or 'munin/design') "
-            "for a compact 1-line-per-claim AI reference with event_id pointers. "
-            "Note: OKF is a distilled highlight index, NOT the complete log — if a detail is missing "
-            "or requires counting/aggregating across sessions, also query `recall`."
-        ),
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "topic": {
-                    "type": "string",
-                    "description": "Optional topic slug (omit or 'index' for L0 topic directory).",
-                },
-                "include_wiki": {
-                    "type": "boolean",
-                    "default": False,
-                    "description": "If true, also append the human-readable Obsidian Wiki body.",
-                },
-                "max_tokens": {
-                    "type": "integer",
-                    "default": 1800,
-                    "minimum": _MIN_TOKENS,
-                    "maximum": _MAX_TOKENS,
-                },
-            },
-            "additionalProperties": False,
-        },
-    },
     {
         "name": "recall",
         "description": (
@@ -197,29 +166,6 @@ def _parse_bool(args: dict[str, Any], key: str, *, default: bool = False) -> boo
     return val
 
 
-def _resolve_okf_page(canonical_repo_root: Path, topic: str) -> Path | None:
-    """Safely resolve a topic slug strictly inside `<canonical_repo>/okf/` (blocks traversal & symlinks)."""
-    clean = topic.strip().strip("/")
-    if not clean or ".." in clean or "\\" in clean or "\x00" in clean:
-        return None
-    if clean.endswith(".md"):
-        clean = clean[:-3]
-    okf_dir = (canonical_repo_root / "okf").resolve()
-    if not okf_dir.is_dir():
-        return None
-    candidates = [okf_dir / f"{clean}.md", okf_dir / clean / "index.md"]
-    for cand in candidates:
-        if cand.is_symlink() or not cand.is_file():
-            continue
-        try:
-            resolved = cand.resolve()
-            resolved.relative_to(okf_dir)
-        except (OSError, ValueError):
-            continue
-        return resolved
-    return None
-
-
 def handle_mcp_request(
     runtime: MuninRuntimeProtocol,
     payload: dict[str, Any],
@@ -229,6 +175,7 @@ def handle_mcp_request(
     bound_canonical_repo: Path | None = None,
 ) -> dict[str, Any] | None:
     """Handle one JSON-RPC 2.0 MCP message; returns None for any notification (missing id)."""
+    _ = bound_canonical_repo
     method = payload.get("method")
     raw_id = payload.get("id")
     has_id = "id" in payload and raw_id is not None
@@ -284,77 +231,6 @@ def handle_mcp_request(
                 if stale_warnings is not None:
                     payload_meta["stale_warnings"] = stale_warnings
                 runtime.record_telemetry("mcp_call", payload_meta, repo_scope=bound_repo_scope)
-
-        if name == "read_topic":
-            raw_topic = args.get("topic")
-            if raw_topic is not None and not isinstance(raw_topic, str):
-                return _jsonrpc_error(req_id, -32602, "topic must be a string")
-            topic_arg = (raw_topic or "").strip() or "index"
-            try:
-                include_wiki = _parse_bool(args, "include_wiki", default=False)
-                max_toks = _parse_bounded_int(
-                    args, "max_tokens", default=1800, lo=_MIN_TOKENS, hi=_MAX_TOKENS
-                )
-            except (TypeError, ValueError) as exc:
-                return _jsonrpc_error(req_id, -32602, str(exc))
-
-            if bound_canonical_repo is None:
-                return _jsonrpc_result(
-                    req_id,
-                    {
-                        "content": [{"type": "text", "text": "No canonical OKF repository bound."}],
-                        "isError": topic_arg != "index",
-                    },
-                )
-            page_path = _resolve_okf_page(bound_canonical_repo, topic_arg)
-            if page_path is None:
-                msg = (
-                    "No OKF topics generated yet."
-                    if topic_arg == "index"
-                    else f"Topic not found: {topic_arg!r}"
-                )
-                return _jsonrpc_result(
-                    req_id,
-                    {
-                        "content": [{"type": "text", "text": msg}],
-                        "isError": topic_arg != "index",
-                    },
-                )
-            raw_md = page_path.read_text(encoding="utf-8")
-            _, _, repo_tags = parse_okf_frontmatter_meta(raw_md)
-            if (
-                topic_arg != "index"
-                and bound_repo_scope is not None
-                and not _scope_matches(bound_repo_scope, repo_tags)
-            ):
-                _log_mcp("read_topic", is_error=True, acl_denied=True)
-                return _jsonrpc_result(
-                    req_id,
-                    {
-                        "content": [{"type": "text", "text": "repo_scope ACL denied"}],
-                        "isError": True,
-                    },
-                )
-            tombstones = (
-                runtime.load_tombstones(bound_canonical_repo)
-                if isinstance(runtime, SqliteMuninRuntime)
-                else set()
-            )
-            rendered = render_compact_okf_reference(
-                raw_md,
-                topic=topic_arg,
-                tombstones=tombstones,
-                include_wiki=include_wiki,
-                max_tokens=max_toks,
-            )
-            _log_mcp("read_topic")
-            return _jsonrpc_result(
-                req_id,
-                {
-                    "content": [{"type": "text", "text": rendered}],
-                    "isError": False,
-                },
-            )
 
         if name == "recall":
             if "worktree_root" in args:

@@ -242,7 +242,7 @@ def test_distiller_llm_piggyback_and_graceful_legacy_fallback(
 
 def test_mcp_recall_session_leads_and_session_id_drilldown_keeps_3_tools(tmp_path: Path) -> None:
     """MCP stays strictly at 3 tools while recall exposes session_leads and session_id filtering."""
-    assert [t["name"] for t in TOOL_DEFINITIONS] == ["read_topic", "recall", "inspect_raw"]
+    assert [t["name"] for t in TOOL_DEFINITIONS] == ["recall", "inspect_raw"]
 
     rt = SqliteMuninRuntime(data_dir=tmp_path / "data")
     try:

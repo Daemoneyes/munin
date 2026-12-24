@@ -14,7 +14,6 @@ from munin.llm_client import LLMClientError
 from munin.mcp_server import handle_mcp_request
 from munin.probe import build_l0_directory, parse_okf_frontmatter_meta, run_turn_probe
 from munin.runtime import create_runtime
-from munin.store import SqliteMuninRuntime
 
 
 def _write_sample_okf(repo: Path) -> None:
@@ -167,8 +166,7 @@ def test_ingest_omp_single_session_file_mode(tmp_path: Path) -> None:
         rt.close()
 
 
-def test_mcp_initialize_instructions_and_read_topic_freshness_banner(tmp_path: Path) -> None:
-    _write_sample_okf(tmp_path)
+def test_mcp_initialize_instructions_contains_drift_rule(tmp_path: Path) -> None:
     rt = create_runtime(tmp_path / "data")
     try:
         init_resp = handle_mcp_request(
@@ -178,22 +176,6 @@ def test_mcp_initialize_instructions_and_read_topic_freshness_banner(tmp_path: P
         )
         assert init_resp is not None
         assert "DRIFT RULE" in init_resp["result"]["instructions"]
-
-        topic_resp = handle_mcp_request(
-            rt,
-            {
-                "jsonrpc": "2.0",
-                "id": 2,
-                "method": "tools/call",
-                "params": {"name": "read_topic", "arguments": {"topic": "authz-svc"}},
-            },
-            bound_canonical_repo=tmp_path,
-        )
-        assert topic_resp is not None
-        text = topic_resp["result"]["content"][0]["text"]
-        assert "updated_at=2026-12-20T01:00:00Z" in text
-        assert "claims=1" in text
-        assert "HISTORICAL SUMMARY" in text
     finally:
         rt.close()
 
@@ -252,47 +234,6 @@ def test_e2e_ingest_omp_absolute_cwd_matches_probe_with_leading_slash(tmp_path: 
         rt.close()
 
 
-def test_read_topic_enforces_repo_scope_acl_and_tombstones(tmp_path: Path) -> None:
-    _write_sample_okf(tmp_path)
-    rt = create_runtime(tmp_path / "data")
-    try:
-        assert isinstance(rt, SqliteMuninRuntime)
-        rt.bind_canonical_repo(tmp_path)
-        # Wrong repo_scope -> denied
-        denied = handle_mcp_request(
-            rt,
-            {
-                "jsonrpc": "2.0",
-                "id": 10,
-                "method": "tools/call",
-                "params": {"name": "read_topic", "arguments": {"topic": "authz-svc"}},
-            },
-            bound_repo_scope="workspace/other-repo",
-            bound_canonical_repo=tmp_path,
-        )
-        assert denied is not None
-        assert denied["result"]["isError"] is True
-        assert "ACL denied" in denied["result"]["content"][0]["text"]
-
-        # Revoke clm_1 -> read_topic MUST NOT serve tombstoned clm_1 line
-        rt.forget_source("clm_1")
-        allowed = handle_mcp_request(
-            rt,
-            {
-                "jsonrpc": "2.0",
-                "id": 11,
-                "method": "tools/call",
-                "params": {"name": "read_topic", "arguments": {"topic": "authz-svc"}},
-            },
-            bound_repo_scope="workspace/authz-svc",
-            bound_canonical_repo=tmp_path,
-        )
-        assert allowed is not None
-        assert allowed["result"]["isError"] is False
-        assert "clm_1" not in allowed["result"]["content"][0]["text"]
-        assert "Raised Envoy RL to 1200 req/s" not in allowed["result"]["content"][0]["text"]
-    finally:
-        rt.close()
 
 
 def test_malformed_jsonl_does_not_wipe_existing_session_events(tmp_path: Path) -> None:
