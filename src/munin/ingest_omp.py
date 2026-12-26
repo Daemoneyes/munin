@@ -25,6 +25,7 @@ from munin.contracts import (
     RawEvent,
     compute_event_id,
 )
+from munin.repo_identity import resolve_git_identity
 from munin.security import (
     UNTRUSTED_DATA_BANNER,
     pre_redact,
@@ -352,7 +353,11 @@ def parse_omp_session_file(
             raw_nodes.append(obj)
 
     active_ids = _resolve_active_branch_ids(raw_nodes, session_active_leaf_id)
-    git_head_sha = _resolve_git_head_sha(session_cwd)
+    git_identity = resolve_git_identity(session_cwd, fallback_scope=repo_scope)
+    repo_scope = git_identity.repo_scope
+    git_head_sha = git_identity.git_head_sha
+    git_branch = git_identity.branch
+    worktree_path = git_identity.worktree_path
 
     events: list[RawEvent] = []
     tool_call_index: dict[str, tuple[str, dict[str, Any]]] = {}
@@ -429,6 +434,8 @@ def parse_omp_session_file(
                 machine_id=host,
                 repo_scope=repo_scope,
                 git_head_sha=git_head_sha,
+                branch=git_branch,
+                worktree_path=worktree_path,
                 touched_files=merged_touched,
                 origin=origin,
                 trust=trust,

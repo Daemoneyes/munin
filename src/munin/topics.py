@@ -18,16 +18,20 @@ from pathlib import Path
 from munin.security import pre_redact
 
 _SLUG_CLEAN_RE = re.compile(r"[^a-z0-9]+")
+RESERVED_TOPIC_SLUGS: frozenset[str] = frozenset({"index"})
 
 
 def normalize_topic_slug(raw: str, *, fallback: str = "general") -> str:
     """Normalize a raw topic string into a coarse kebab-case slug (<= 3 segments, <= 40 chars)."""
+    safe_fallback = fallback if fallback not in RESERVED_TOPIC_SLUGS else "general"
     cleaned = pre_redact(raw).strip().lower()
     parts = [p for p in _SLUG_CLEAN_RE.split(cleaned) if p]
     if not parts:
-        return fallback
+        return safe_fallback
     slug = "-".join(parts[:3])[:40].strip("-")
-    return slug or fallback
+    if not slug or slug in RESERVED_TOPIC_SLUGS:
+        return safe_fallback
+    return slug
 
 
 def default_topic_from_repo_scope(repo_scope: str) -> str:
