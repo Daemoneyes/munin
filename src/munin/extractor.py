@@ -20,6 +20,7 @@ import json
 import os
 import re
 import tempfile
+import time
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
@@ -114,6 +115,18 @@ _ENV_HINT_RE = re.compile(
     re.IGNORECASE,
 )
 _SENTENCE_SPLIT_RE = re.compile(r"(?:\n+|(?<=[.!?\u3002\uff01\uff1f])\s+)")
+_URL_DOMAIN_TLD_RE = re.compile(
+    r"(?:^https?://|://|^(?:www\.)?[a-z0-9-]+(?:\.[a-z0-9-]+)*\.(?:com|org|net|io|dev|ai|gov|edu|co|app|xyz)(?:/|$))",
+    re.IGNORECASE,
+)
+
+
+def _looks_like_url_or_domain(value: str) -> bool:
+    """Return True if a candidate component string is a web URL or bare domain path."""
+    cleaned = value.strip()
+    if not cleaned:
+        return False
+    return bool(_URL_DOMAIN_TLD_RE.search(cleaned))
 
 
 def _atomic_write_text(target: Path, content: str) -> None:
@@ -207,6 +220,9 @@ class ExtractionReport:
     sessions_pruned: int
     fragments_emitted: int
     manifest_entries_appended: int
+    retry_count: int = 0
+    sessions_failed: int = 0
+    failure_records: tuple[str, ...] = ()
 
 
 def _classify_claim_kind(text: str) -> ClaimKind:
@@ -231,13 +247,17 @@ def _derive_precondition(event: RawEvent, clean_text: str) -> ClaimPrecondition:
     comp_val = ""
     if event.touched_files:
         comp_val = pre_redact(event.touched_files[0]).strip()
-    if not comp_val or comp_val.lower() in _GENERIC_PRECONDITION_VALUES:
-        # Look for an explicit file path or service/module identifier in ALREADY-REDACTED text.
-        path_match = re.search(
-            r"\b([A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+\.[A-Za-z0-9]{1,8})\b",
+    if not comp_val or comp_val.lower() in _GENERIC_PRECONDITION_VALUES or _looks_like_url_or_domain(comp_val):
+        # Look for an explicit file path (never a web URL/domain like arxiv.org/abs/2612.22220).
+        comp_val = UNSCOPED_COMPONENT
+        for path_match in re.finditer(
+            r"(?<![A-Za-z0-9_.:/-])([A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+\.[A-Za-z0-9]{1,8})\b",
             clean_text,
-        )
-        comp_val = pre_redact(path_match.group(1)).strip() if path_match else UNSCOPED_COMPONENT
+        ):
+            cand = pre_redact(path_match.group(1)).strip()
+            if cand and not _looks_like_url_or_domain(cand):
+                comp_val = cand
+                break
 
     return ClaimPrecondition(
         repo_scope=safe_repo,
@@ -379,7 +399,11 @@ def _distill_chunk_with_llm(
         )
         comp_val = (
             comp_raw
-            if comp_raw and comp_raw.lower() not in _GENERIC_PRECONDITION_VALUES
+            if (
+                comp_raw
+                and comp_raw.lower() not in _GENERIC_PRECONDITION_VALUES
+                and not _looks_like_url_or_domain(comp_raw)
+            )
             else fallback_pre.path_or_component
         )
         precond = ClaimPrecondition(
@@ -515,8 +539,17 @@ def extract_fragments_from_events(
     distiller: LLMEndpointConfig | None = None,
     topic_registry: TopicRegistry | None = None,
     llm_summaries_by_scope: dict[str, list[str]] | None = None,
+    failed_chunks_out: list[str] | None = None,
+    retry_events_out: list[dict[str, object]] | None = None,
 ) -> list[ExtractedFragment]:
-    """Extract deterministic, redacted, verbatim-verified fragments from a session's events."""
+    """Extract redacted, verbatim-verified fragments from a session's events.
+
+    When `distiller.enabled` is True, each chunk retries up to `distiller.max_retries`
+    times with exponential backoff on `LLMClientError`. If all attempts fail, the chunk
+    is skipped and recorded in `failed_chunks_out` (NEVER silently downgraded to
+    raw-chat regex fallback) so the caller can hold the session cursor for retry on the
+    next sleep run.
+    """
     allowed_origins = frozenset(policy.extractable_origins)
 
     if distiller is not None and distiller.enabled:
@@ -534,29 +567,53 @@ def extract_fragments_from_events(
             safe_scope = pre_redact(ev.repo_scope)
             eligible_by_scope.setdefault(safe_scope, []).append((ev, clean_text))
 
+        total_attempts = 1 + max(0, distiller.max_retries)
         llm_fragments: list[ExtractedFragment] = []
         for scope, scoped_eligible in sorted(eligible_by_scope.items()):
             scope_sink: list[str] = []
-            for chunk in _chunk_events_for_distiller(scoped_eligible, distiller.max_chunk_chars):
-                try:
-                    llm_fragments.extend(
-                        _distill_chunk_with_llm(
-                            chunk,
-                            endpoint=distiller,
-                            policy=policy,
-                            topic_registry=topic_registry,
-                            summary_sink=scope_sink,
+            for chunk_idx, chunk in enumerate(
+                _chunk_events_for_distiller(scoped_eligible, distiller.max_chunk_chars)
+            ):
+                chunk_chars = sum(len(txt) for _, txt in chunk)
+                sid = chunk[0][0].session_id if chunk else ""
+                last_err: LLMClientError | None = None
+                for attempt in range(total_attempts):
+                    try:
+                        llm_fragments.extend(
+                            _distill_chunk_with_llm(
+                                chunk,
+                                endpoint=distiller,
+                                policy=policy,
+                                topic_registry=topic_registry,
+                                summary_sink=scope_sink,
+                            )
                         )
-                    )
-                except LLMClientError:
-                    # Fail gracefully per chunk to deterministic extraction so one timeout never loses data.
-                    llm_fragments.extend(
-                        extract_fragments_from_events(
-                            [ev for ev, _ in chunk],
-                            policy=policy,
-                            distiller=None,
-                            topic_registry=topic_registry,
-                        )
+                        last_err = None
+                        break
+                    except LLMClientError as exc:
+                        last_err = exc
+                        will_retry = attempt + 1 < total_attempts
+                        if retry_events_out is not None:
+                            retry_events_out.append(
+                                {
+                                    "schema_version": "extractor_retry/v1",
+                                    "ts_utc": datetime.now(UTC).isoformat(),
+                                    "session_id": sid,
+                                    "repo_scope": scope,
+                                    "chunk_index": chunk_idx,
+                                    "chunk_chars": chunk_chars,
+                                    "attempt": attempt + 1,
+                                    "total_attempts": total_attempts,
+                                    "model": distiller.model,
+                                    "outcome": "retrying" if will_retry else "failed",
+                                    "error": pre_redact(str(exc))[:300],
+                                }
+                            )
+                        if will_retry and distiller.retry_backoff_seconds > 0:
+                            time.sleep(distiller.retry_backoff_seconds * (2**attempt))
+                if last_err is not None and failed_chunks_out is not None:
+                    failed_chunks_out.append(
+                        f"{sid}|{scope}#chunk{chunk_idx}({chunk_chars}c):{pre_redact(str(last_err))[:200]}"
                     )
             if llm_summaries_by_scope is not None and scope_sink:
                 llm_summaries_by_scope[scope] = scope_sink
@@ -786,15 +843,27 @@ def run_phase1_extraction(
 
     def _run_one(
         item: tuple[str, list[RawEvent], str, Path],
-    ) -> tuple[str, str, Path, list[ExtractedFragment], list[SessionSummary]]:
+    ) -> tuple[
+        str,
+        str,
+        Path,
+        list[ExtractedFragment],
+        list[SessionSummary],
+        list[str],
+        list[dict[str, object]],
+    ]:
         sid, evs, rhash, ifile = item
         llm_summaries: dict[str, list[str]] = {}
+        failed_chunks: list[str] = []
+        retry_events: list[dict[str, object]] = []
         extracted = extract_fragments_from_events(
             evs,
             policy=active_policy,
             distiller=active_config.distiller,
             topic_registry=topic_registry,
             llm_summaries_by_scope=llm_summaries,
+            failed_chunks_out=failed_chunks,
+            retry_events_out=retry_events,
         )
         summaries = build_scoped_session_summaries(
             evs,
@@ -802,7 +871,7 @@ def run_phase1_extraction(
             llm_summaries_by_scope=llm_summaries,
             policy=active_policy,
         )
-        return sid, rhash, ifile, extracted, summaries
+        return sid, rhash, ifile, extracted, summaries, failed_chunks, retry_events
 
     # Bounded 4-worker parallel LLM distillation; persist inbox + manifest + cursor serially in order.
     if active_config.distiller.enabled and len(to_extract) > 1:
@@ -811,7 +880,26 @@ def run_phase1_extraction(
     else:
         results = [_run_one(item) for item in to_extract]
 
-    for session_id, range_hash, inbox_file, frags, session_summaries in results:
+    retry_log_path = manifests_dir / "extractor_retries.jsonl"
+    all_retry_events: list[dict[str, object]] = []
+    all_failure_records: list[str] = []
+    sessions_failed = 0
+
+    for (
+        session_id,
+        range_hash,
+        inbox_file,
+        frags,
+        session_summaries,
+        failed_chunks,
+        retry_events,
+    ) in results:
+        all_retry_events.extend(retry_events)
+        if failed_chunks:
+            # Hold cursor and skip inbox overwrite so next sleep retries this session cleanly.
+            sessions_failed += 1
+            all_failure_records.extend(failed_chunks)
+            continue
         for summary in session_summaries:
             runtime.upsert_session_summary(summary, persist_manifest=True)
         jsonl_content = "".join(
@@ -853,10 +941,28 @@ def run_phase1_extraction(
         sessions_processed += 1
         fragments_emitted += len(frags)
 
+    if all_retry_events:
+        needs_nl = False
+        if retry_log_path.is_file() and retry_log_path.stat().st_size > 0:
+            with retry_log_path.open("rb") as rf:
+                rf.seek(-1, os.SEEK_END)
+                needs_nl = rf.read(1) != b"\n"
+        with retry_log_path.open("a", encoding="utf-8") as rf_out:
+            if needs_nl:
+                rf_out.write("\n")
+            for rec in all_retry_events:
+                rf_out.write(json.dumps(rec, ensure_ascii=False, sort_keys=True) + "\n")
+            rf_out.flush()
+            os.fsync(rf_out.fileno())
+
+    retry_count = sum(1 for r in all_retry_events if r.get("outcome") == "retrying")
     return ExtractionReport(
         sessions_processed=sessions_processed,
         sessions_skipped_unchanged=sessions_skipped,
         sessions_pruned=sessions_pruned,
         fragments_emitted=fragments_emitted,
         manifest_entries_appended=manifest_appended,
+        retry_count=retry_count,
+        sessions_failed=sessions_failed,
+        failure_records=tuple(all_failure_records),
     )

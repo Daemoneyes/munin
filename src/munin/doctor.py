@@ -8,10 +8,12 @@ import shutil
 import sqlite3
 import stat
 import tomllib
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, fields
 from pathlib import Path
 from typing import Literal
 from urllib.parse import urlparse
+
+from munin.config import EmbeddingConfig, LLMEndpointConfig, RecallConfig
 
 CheckStatus = Literal["pass", "warn", "fail"]
 
@@ -29,6 +31,9 @@ ALLOWED_MODEL_KEYS = frozenset(
         "timeout_ms",
     }
 )
+ALLOWED_ENDPOINT_KEYS = frozenset(f.name for f in fields(LLMEndpointConfig))
+ALLOWED_EMBEDDING_KEYS = frozenset(f.name for f in fields(EmbeddingConfig))
+ALLOWED_RECALL_KEYS = frozenset(f.name for f in fields(RecallConfig))
 
 
 @dataclass(frozen=True)
@@ -174,10 +179,25 @@ def _extract_allowlist(raw: dict[str, object], issues: list[str]) -> frozenset[s
     return frozenset(h.strip().lower() for h in hosts)
 
 
-def check_config_security(config_path: Path | None = None) -> CheckResult:
+def check_config_security(
+    config_path: Path | None = None,
+    *,
+    canonical_repo_root: Path | None = None,
+) -> CheckResult:
     """Strictly audit config.toml for TLS, host allowlist, schema shape, and auto_push safety."""
     explicit = config_path is not None
-    target = config_path or (Path.home() / ".munin" / "config.toml")
+    if config_path is not None:
+        target = config_path
+    else:
+        canon_cfg = (
+            canonical_repo_root.expanduser().resolve() / "config.toml"
+            if canonical_repo_root is not None
+            else None
+        )
+        if canon_cfg is not None and canon_cfg.is_file():
+            target = canon_cfg
+        else:
+            target = Path.home() / ".config" / "munin" / "config.toml"
     try:
         st = target.stat()
     except FileNotFoundError:
@@ -199,6 +219,45 @@ def check_config_security(config_path: Path | None = None) -> CheckResult:
 
     issues: list[str] = []
     allowed_hosts = _extract_allowlist(raw, issues)
+
+    for role in ("distiller", "decision", "writer"):
+        sec = raw.get(role)
+        if sec is None:
+            continue
+        if not isinstance(sec, dict):
+            issues.append(f"[{role}] must be a TOML table")
+            continue
+        for key, val in sec.items():
+            if isinstance(val, dict):
+                issues.append(f"{role}.{key} unexpected nested table")
+            elif key not in ALLOWED_ENDPOINT_KEYS:
+                issues.append(f"{role}.{key} unrecognized endpoint key")
+        if "base_url" in sec and str(sec["base_url"]).strip():
+            _validate_endpoint_url(role, sec["base_url"], allowed_hosts, issues)
+
+    emb_section = raw.get("embedding")
+    if emb_section is not None:
+        if not isinstance(emb_section, dict):
+            issues.append("[embedding] must be a TOML table")
+        else:
+            for key, val in emb_section.items():
+                if isinstance(val, dict):
+                    issues.append(f"embedding.{key} unexpected nested table")
+                elif key not in ALLOWED_EMBEDDING_KEYS:
+                    issues.append(f"embedding.{key} unrecognized embedding key")
+            if "base_url" in emb_section and str(emb_section["base_url"]).strip():
+                _validate_endpoint_url("embedding", emb_section["base_url"], allowed_hosts, issues)
+
+    recall_section = raw.get("recall")
+    if recall_section is not None:
+        if not isinstance(recall_section, dict):
+            issues.append("[recall] must be a TOML table")
+        else:
+            for key, val in recall_section.items():
+                if isinstance(val, dict):
+                    issues.append(f"recall.{key} unexpected nested table")
+                elif key not in ALLOWED_RECALL_KEYS:
+                    issues.append(f"recall.{key} unrecognized recall key")
 
     models_section = raw.get("models")
     if models_section is not None:
@@ -236,6 +295,7 @@ def check_config_security(config_path: Path | None = None) -> CheckResult:
 def run_doctor(
     *,
     config_path: Path | None = None,
+    canonical_repo_root: Path | None = None,
     omp_sessions_dir: Path | None = None,
 ) -> DoctorReport:
     """Run all Munin preflight checks."""
@@ -243,6 +303,6 @@ def run_doctor(
         check_sqlite_fts5(),
         check_gitleaks(),
         check_omp_sessions(omp_sessions_dir),
-        check_config_security(config_path),
+        check_config_security(config_path, canonical_repo_root=canonical_repo_root),
     )
     return DoctorReport(checks=checks)

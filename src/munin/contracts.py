@@ -88,6 +88,7 @@ class RawEvent:
     raw_ref: str
     git_head_sha: str | None = None
     branch: str | None = None
+    worktree_path: str | None = None
     touched_files: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
@@ -165,6 +166,9 @@ class RecallHit:
     superseded_by: str | None = None
     supersede_reason: str | None = None
     stale_code_warning: str | None = None
+    git_head_sha: str | None = None
+    branch: str | None = None
+    worktree_path: str | None = None
     rank: int = 0
 
 
@@ -177,6 +181,7 @@ class RecallResponse:
     next_cursor: str | None = None
     empty_reason: str | None = None
     approx_tokens: int = 0
+    stale_check_status: Literal["checked", "unavailable"] = "unavailable"
 
 
 @dataclass(frozen=True)

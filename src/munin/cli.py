@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import json
+import os
 import shutil
 import socket
 import subprocess
@@ -28,7 +29,7 @@ from munin.ingest_omp import ingest_omp_sessions
 from munin.mcp_server import serve_stdio
 from munin.probe import build_l0_directory, run_turn_probe
 from munin.runtime import create_runtime
-from munin.store import SqliteMuninRuntime
+from munin.store import SqliteMuninRuntime, legacy_data_dir_has_events
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -44,6 +45,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Run environment, SQLite FTS5, and security preflight checks.",
     )
     doctor_parser.add_argument("--config", type=Path, default=None, help="Path to config.toml")
+    doctor_parser.add_argument(
+        "--canonical-repo",
+        type=Path,
+        default=None,
+        help="Optional canonical memory repo root to check for config.toml",
+    )
     doctor_parser.add_argument(
         "--omp-sessions",
         type=Path,
@@ -209,6 +216,12 @@ def build_parser() -> argparse.ArgumentParser:
     stats_parser.add_argument("--days", type=int, default=7)
     stats_parser.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
 
+    migrate_parser = subparsers.add_parser(
+        "migrate-scopes",
+        help="Idempotently normalize historical worktree repo_scopes to canonical git common-dir.",
+    )
+    migrate_parser.add_argument("--data-dir", type=Path, default=None)
+
     subparsers.add_parser(
         "eval-poisoning",
         help="Run the 20-case L1-L4 adversarial poisoning regression gate.",
@@ -240,7 +253,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             setattr(args, attr, val.expanduser())
 
     if args.command == "doctor":
-        report = run_doctor(config_path=args.config, omp_sessions_dir=args.omp_sessions)
+        report = run_doctor(
+            config_path=args.config,
+            canonical_repo_root=args.canonical_repo,
+            omp_sessions_dir=args.omp_sessions,
+        )
         if args.json:
             print(report.to_json())
         else:
@@ -361,13 +378,6 @@ def main(argv: Sequence[str] | None = None) -> int:
                 canonical_repo_root=canon,
                 machine_id=args.holder_id,
             )
-            ext_rep = run_phase1_extraction(rt, canonical_repo_root=canon, config=cfg)
-            cons_rep = run_phase2_consolidation(canon, holder_id=args.holder_id, config=cfg)
-            promoted_pages, linked_claims = (0, 0)
-            if not args.no_auto_approve:
-                promoted_pages, linked_claims = promote_all_proposals_to_okf(
-                    rt, canonical_repo_root=canon, holder_id=args.holder_id
-                )
             vec_summary: dict[str, object] | None = None
             if cfg.embedding.enabled:
                 try:
@@ -375,6 +385,13 @@ def main(argv: Sequence[str] | None = None) -> int:
                     vec_summary = dataclasses.asdict(vec_rep)
                 except EmbeddingClientError as exc:
                     vec_summary = {"error": str(exc)}
+            ext_rep = run_phase1_extraction(rt, canonical_repo_root=canon, config=cfg)
+            cons_rep = run_phase2_consolidation(canon, holder_id=args.holder_id, config=cfg)
+            promoted_pages, linked_claims = (0, 0)
+            if not args.no_auto_approve:
+                promoted_pages, linked_claims = promote_all_proposals_to_okf(
+                    rt, canonical_repo_root=canon, holder_id=args.holder_id
+                )
             git_pushed = False
             git_bin = shutil.which("git")
             if args.git_push and git_bin and (canon / ".git").exists():
@@ -487,6 +504,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         prompt = str(payload.get("prompt", "")).strip()
         repo_scope = payload.get("repo_scope")
         scope_str = str(repo_scope) if isinstance(repo_scope, str) and repo_scope.strip() else None
+        raw_session_id = payload.get("current_session_id")
+        current_session_id = (
+            raw_session_id.strip()
+            if isinstance(raw_session_id, str) and raw_session_id.strip()
+            else None
+        )
 
         cfg = load_config(config_path=args.config, canonical_repo_root=args.canonical_repo)
         rt = create_runtime(args.data_dir)
@@ -498,6 +521,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 rt,
                 prompt=prompt,
                 repo_scope=scope_str,
+                current_session_id=current_session_id,
                 canonical_repo_root=args.canonical_repo,
                 decision_endpoint=cfg.decision,
                 decision_timeout_s=max(0.2, float(args.decision_timeout)),
@@ -510,11 +534,20 @@ def main(argv: Sequence[str] | None = None) -> int:
             rt.close()
 
     if args.command == "stats":
+        if args.data_dir is None and not os.environ.get("MUNIN_DATA_DIR", "").strip():
+            legacy_db = legacy_data_dir_has_events()
+            if legacy_db is not None:
+                print(
+                    f"[munin] Notice: non-empty legacy DB found at {legacy_db}. "
+                    "Default data_dir is ~/.local/share/munin; migrate or pass --data-dir ~/.munin.",
+                    file=sys.stderr,
+                )
         rt = create_runtime(args.data_dir)
         try:
             if not isinstance(rt, SqliteMuninRuntime):
                 return 1
             summary = rt.summarize_telemetry(days=max(1, int(args.days)))
+            summary["db_path"] = str(rt.db_path)
             if args.json:
                 print(json.dumps(summary, ensure_ascii=False, indent=2))
             else:
@@ -522,6 +555,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 mc = summary["mcp"]
                 ig = summary["ingest"]
                 print(f"=== Munin Local Telemetry (last {summary['window_days']}d) ===")
+                print(f"DB     : {rt.db_path}")
                 print(
                     f"Probe  : total={pr['total']} (non_trivial={pr['non_trivial']}, trivial_skip={pr['trivial_skipped']}) "
                     f"| fts_hit={pr['fts_hit_rate']*100:.1f}% | inject={pr['inject_rate']*100:.1f}% "
@@ -538,6 +572,17 @@ def main(argv: Sequence[str] | None = None) -> int:
                     f"| scanned={ig['sessions_scanned']} ingested={ig['events_ingested']} failed={ig['failed_files']} "
                     f"| p50={ig['p50_ms']}ms p95={ig['p95_ms']}ms"
                 )
+            return 0
+        finally:
+            rt.close()
+
+    if args.command == "migrate-scopes":
+        rt = create_runtime(args.data_dir)
+        try:
+            if not isinstance(rt, SqliteMuninRuntime):
+                return 1
+            mig_rep = rt.migrate_repo_scopes()
+            print(json.dumps(mig_rep, ensure_ascii=False))
             return 0
         finally:
             rt.close()
