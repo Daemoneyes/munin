@@ -9,7 +9,7 @@ import sqlite3
 import weakref
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Self, cast
+from typing import Any, Literal, Self, cast
 
 from munin.config import EmbeddingConfig, RecallConfig
 from munin.contracts import (
@@ -53,6 +53,7 @@ CREATE TABLE IF NOT EXISTS raw_events (
     repo_scope    TEXT NOT NULL,
     git_head_sha  TEXT,
     branch        TEXT,
+    worktree_path TEXT,
     touched_files TEXT NOT NULL DEFAULT '[]',
     origin        TEXT NOT NULL,
     trust         TEXT NOT NULL,
@@ -356,6 +357,7 @@ def _parse_event_dict(raw: dict[str, Any]) -> RawEvent:
         raw_ref=str(raw["raw_ref"]),
         git_head_sha=str(raw["git_head_sha"]) if raw.get("git_head_sha") is not None else None,
         branch=str(raw["branch"]) if raw.get("branch") is not None else None,
+        worktree_path=str(raw["worktree_path"]) if raw.get("worktree_path") is not None else None,
         touched_files=touched,
     )
 
@@ -386,6 +388,34 @@ def _hit_token_cost(hit: RecallHit) -> int:
     return _approx_tokens(serialized)
 
 
+def resolve_data_dir(data_dir: Path | None = None) -> Path:
+    """Deterministic Munin data directory: explicit arg > MUNIN_DATA_DIR > ~/.local/share/munin."""
+    if data_dir is not None:
+        return data_dir.expanduser().resolve()
+    env_dir = os.environ.get("MUNIN_DATA_DIR", "").strip()
+    if env_dir:
+        return Path(env_dir).expanduser().resolve()
+    return (Path.home() / ".local" / "share" / "munin").resolve()
+
+
+def legacy_data_dir_has_events() -> Path | None:
+    """Return legacy `~/.munin/munin.db` ONLY if it contains >=1 ingested raw event."""
+    legacy_db = (Path.home() / ".munin" / "munin.db").resolve()
+    if not legacy_db.is_file():
+        return None
+    try:
+        conn = sqlite3.connect(f"file:{legacy_db}?mode=ro", uri=True)
+        try:
+            row = conn.execute("SELECT count(*) FROM raw_events").fetchone()
+            if row is not None and int(row[0]) > 0:
+                return legacy_db
+        finally:
+            conn.close()
+    except (sqlite3.Error, OSError):
+        return None
+    return None
+
+
 class SqliteMuninRuntime:
     """Local SQLite3 FTS5 implementation of MuninRuntimeProtocol."""
 
@@ -396,7 +426,7 @@ class SqliteMuninRuntime:
         embedding_config: EmbeddingConfig | None = None,
         recall_config: RecallConfig | None = None,
     ) -> None:
-        self._data_dir = (data_dir or (Path.home() / ".munin")).resolve()
+        self._data_dir = resolve_data_dir(data_dir)
         self._data_dir.mkdir(parents=True, exist_ok=True)
         self._data_dir.chmod(0o700)
         self._embedding_config = embedding_config or EmbeddingConfig()
@@ -410,6 +440,12 @@ class SqliteMuninRuntime:
         self._conn.execute("PRAGMA journal_mode=WAL;")
         self._conn.execute("PRAGMA foreign_keys=ON;")
         self._conn.executescript(_SCHEMA_SQL)
+        cols = {
+            str(r["name"])
+            for r in self._conn.execute("PRAGMA table_info(raw_events);").fetchall()
+        }
+        if "worktree_path" not in cols:
+            self._conn.execute("ALTER TABLE raw_events ADD COLUMN worktree_path TEXT;")
         self._conn.commit()
 
     def set_embedding_config(self, cfg: EmbeddingConfig) -> None:
@@ -429,6 +465,10 @@ class SqliteMuninRuntime:
 
     def __exit__(self, *_: object) -> None:
         self.close()
+
+    @property
+    def db_path(self) -> Path:
+        return self._db_path
 
     @property
     def data_dir(self) -> Path:
@@ -521,9 +561,9 @@ class SqliteMuninRuntime:
             """
             INSERT INTO raw_events (
                 event_id, session_id, user_turn_id, seq_no, machine_id, repo_scope,
-                git_head_sha, branch, touched_files, origin, trust,
+                git_head_sha, branch, worktree_path, touched_files, origin, trust,
                 event_ts, observed_at, role, text, raw_ref
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(event_id) DO UPDATE SET
                 session_id = excluded.session_id,
                 user_turn_id = excluded.user_turn_id,
@@ -532,6 +572,7 @@ class SqliteMuninRuntime:
                 repo_scope = excluded.repo_scope,
                 git_head_sha = excluded.git_head_sha,
                 branch = excluded.branch,
+                worktree_path = excluded.worktree_path,
                 touched_files = excluded.touched_files,
                 origin = excluded.origin,
                 trust = excluded.trust,
@@ -550,6 +591,7 @@ class SqliteMuninRuntime:
                 event.repo_scope,
                 event.git_head_sha,
                 event.branch,
+                event.worktree_path,
                 touched_json,
                 event.origin,
                 event.trust,
@@ -1438,9 +1480,17 @@ class SqliteMuninRuntime:
                 )
 
             touched = tuple(json.loads(str(row["touched_files"])))
+            row_sha = str(row["git_head_sha"]) if row["git_head_sha"] is not None else None
+            row_branch = str(row["branch"]) if row["branch"] is not None else None
+            row_cols = set(row.keys())
+            row_wt = (
+                str(row["worktree_path"])
+                if "worktree_path" in row_cols and row["worktree_path"] is not None
+                else None
+            )
             stale_warning = check_stale_code(
                 worktree_root=req.worktree_root,
-                git_head_sha=str(row["git_head_sha"]) if row["git_head_sha"] is not None else None,
+                git_head_sha=row_sha,
                 touched_files=touched,
             )
 
@@ -1457,6 +1507,9 @@ class SqliteMuninRuntime:
                 superseded_by=sup_by,
                 supersede_reason=reason,
                 stale_code_warning=stale_warning,
+                git_head_sha=row_sha,
+                branch=row_branch,
+                worktree_path=row_wt,
                 rank=rel_rank,
             )
             hit_tokens = _hit_token_cost(hit)
@@ -1479,6 +1532,9 @@ class SqliteMuninRuntime:
                     superseded_by=hit.superseded_by,
                     supersede_reason=hit.supersede_reason,
                     stale_code_warning=hit.stale_code_warning,
+                    git_head_sha=hit.git_head_sha,
+                    branch=hit.branch,
+                    worktree_path=hit.worktree_path,
                     rank=hit.rank,
                 )
                 hit_tokens = _hit_token_cost(hit)
@@ -1490,6 +1546,9 @@ class SqliteMuninRuntime:
         # Preserve relevance rank order (rank=1 first) so top hits are never buried or truncated.
         has_more = (offset + consumed) < len(scored)
         next_cursor = str(offset + consumed) if has_more else None
+        stale_status: Literal["checked", "unavailable"] = (
+            "checked" if req.worktree_root is not None else "unavailable"
+        )
 
         return RecallResponse(
             untrusted_data_banner=UNTRUSTED_DATA_BANNER,
@@ -1499,7 +1558,136 @@ class SqliteMuninRuntime:
             next_cursor=next_cursor,
             empty_reason=None if (selected_hits or session_leads) else "token_budget_exhausted",
             approx_tokens=used_tokens,
+            stale_check_status=stale_status,
         )
+
+    def migrate_repo_scopes(self) -> dict[str, int]:
+        """Idempotently normalize historical `repo_scope` rows via git `--git-common-dir`.
+
+        1. Existing directories on disk are resolved via `resolve_git_identity`.
+        2. Deleted worktree directories are migrated ONLY when an event's recorded `git_head_sha`
+           is cryptographically verified (`git cat-file -e`) in a known canonical git repo.
+        Original `repo_scope` is preserved in `worktree_path` before updating.
+        """
+        from munin.repo_identity import commit_exists_in_repo, resolve_git_identity
+
+        distinct_scopes = [
+            str(r["repo_scope"])
+            for r in self._conn.execute("SELECT DISTINCT repo_scope FROM raw_events;").fetchall()
+        ]
+        mapping: dict[str, str] = {}
+        canonical_git_roots: set[str] = set()
+
+        for scope in distinct_scopes:
+            abs_dir = Path("/" + scope)
+            if abs_dir.is_dir():
+                gid = resolve_git_identity(str(abs_dir), fallback_scope=scope)
+                if (Path("/" + gid.repo_scope) / ".git").exists():
+                    canonical_git_roots.add(gid.repo_scope)
+                if gid.repo_scope != scope:
+                    mapping[scope] = gid.repo_scope
+
+        # Commit-verified recovery for already-deleted ephemeral worktrees
+        if canonical_git_roots:
+            sorted_roots = sorted(canonical_git_roots)
+            for scope in distinct_scopes:
+                if scope in mapping or Path("/" + scope).is_dir():
+                    continue
+                sha_row = self._conn.execute(
+                    "SELECT git_head_sha FROM raw_events WHERE repo_scope = ? "
+                    "AND git_head_sha IS NOT NULL LIMIT 1;",
+                    (scope,),
+                ).fetchone()
+                if sha_row is None or not sha_row["git_head_sha"]:
+                    continue
+                sha = str(sha_row["git_head_sha"])
+                for canon_root in sorted_roots:
+                    if commit_exists_in_repo(Path("/" + canon_root), sha):
+                        mapping[scope] = canon_root
+                        break
+
+        events_updated = 0
+        summaries_updated = 0
+        if mapping:
+            with self._conn:
+                for old_scope, new_scope in mapping.items():
+                    cur = self._conn.execute(
+                        "UPDATE raw_events "
+                        "SET worktree_path = COALESCE(worktree_path, repo_scope), "
+                        "    repo_scope = ? "
+                        "WHERE repo_scope = ?;",
+                        (new_scope, old_scope),
+                    )
+                    events_updated += cur.rowcount
+                    self._conn.execute(
+                        "UPDATE memory_docs SET repo_scope = ? WHERE repo_scope = ?;",
+                        (new_scope, old_scope),
+                    )
+
+                    # Migrate session_summaries without violating PK (session_id, repo_scope)
+                    rows = self._conn.execute(
+                        "SELECT session_id, started_at, ended_at, num_events, summary, "
+                        "search_text, source_event_ids, source_hash, updated_at "
+                        "FROM session_summaries WHERE repo_scope = ?;",
+                        (old_scope,),
+                    ).fetchall()
+                    for sr in rows:
+                        self._conn.execute(
+                            "INSERT OR REPLACE INTO session_summaries "
+                            "(session_id, repo_scope, started_at, ended_at, num_events, "
+                            "summary, search_text, source_event_ids, source_hash, updated_at) "
+                            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);",
+                            (
+                                sr["session_id"],
+                                new_scope,
+                                sr["started_at"],
+                                sr["ended_at"],
+                                sr["num_events"],
+                                sr["summary"],
+                                sr["search_text"],
+                                sr["source_event_ids"],
+                                sr["source_hash"],
+                                sr["updated_at"],
+                            ),
+                        )
+                        self._conn.execute(
+                            "DELETE FROM session_summaries WHERE session_id = ? AND repo_scope = ?;",
+                            (sr["session_id"], old_scope),
+                        )
+                        summaries_updated += 1
+
+                    # Migrate sessions_vec keys to match new_scope
+                    vrows = self._conn.execute(
+                        "SELECT session_id, content_hash, profile_hash, dims, vec, updated_at "
+                        "FROM sessions_vec WHERE repo_scope = ?;",
+                        (old_scope,),
+                    ).fetchall()
+                    for vr in vrows:
+                        self._conn.execute(
+                            "INSERT OR REPLACE INTO sessions_vec "
+                            "(session_id, repo_scope, content_hash, profile_hash, dims, vec, updated_at) "
+                            "VALUES (?, ?, ?, ?, ?, ?, ?);",
+                            (
+                                vr["session_id"],
+                                new_scope,
+                                vr["content_hash"],
+                                vr["profile_hash"],
+                                vr["dims"],
+                                vr["vec"],
+                                vr["updated_at"],
+                            ),
+                        )
+                        self._conn.execute(
+                            "DELETE FROM sessions_vec WHERE session_id = ? AND repo_scope = ?;",
+                            (vr["session_id"], old_scope),
+                        )
+
+        return {
+            "scopes_scanned": len(distinct_scopes),
+            "scopes_migrated": len(mapping),
+            "events_updated": events_updated,
+            "summaries_updated": summaries_updated,
+        }
 
     def inspect_raw(
         self,

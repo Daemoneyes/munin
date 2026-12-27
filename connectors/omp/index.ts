@@ -13,10 +13,10 @@
  * Do NOT also list this file in ~/.omp/agent/config.yml (avoids double registration).
  */
 
-import { execFile, spawn } from "node:child_process";
-import { existsSync, readdirSync, statSync } from "node:fs";
+import { execFile, execFileSync, spawn } from "node:child_process";
+import { closeSync, existsSync, openSync, readdirSync, readSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 
 type BeforeAgentStartEvent = {
 	prompt?: string;
@@ -65,11 +65,47 @@ function resolveMuninCmd(subArgs: string[]): { cmd: string; args: string[] } {
 		return { cmd: process.env.MUNIN_BIN, args: subArgs };
 	}
 	const repoDir = process.env.MUNIN_REPO_DIR || join(HOME, "workspace", "private", "munin");
+	const venvMunin = join(repoDir, ".venv", "bin", "munin");
+	if (existsSync(venvMunin)) {
+		return { cmd: venvMunin, args: subArgs };
+	}
 	if (existsSync(join(repoDir, "pyproject.toml"))) {
 		const uvBin = existsSync("/opt/homebrew/bin/uv") ? "/opt/homebrew/bin/uv" : "uv";
-		return { cmd: uvBin, args: ["--directory", repoDir, "run", "munin", ...subArgs] };
+		return { cmd: uvBin, args: ["--directory", repoDir, "run", "--no-sync", "munin", ...subArgs] };
 	}
 	return { cmd: "munin", args: subArgs };
+}
+
+function readSessionIdFromFileHeader(sessionFile?: string): string | undefined {
+	if (!sessionFile || !existsSync(sessionFile)) return undefined;
+	let fd: number | undefined;
+	try {
+		fd = openSync(sessionFile, "r");
+		const buf = Buffer.alloc(2048);
+		const n = readSync(fd, buf, 0, buf.length, 0);
+		if (n <= 0) return undefined;
+		const firstLine = buf.subarray(0, n).toString("utf8").split("\n", 1)[0]?.trim();
+		if (!firstLine) return undefined;
+		const header = JSON.parse(firstLine) as { id?: unknown; session_id?: unknown };
+		const candidate = typeof header.id === "string" ? header.id : typeof header.session_id === "string" ? header.session_id : "";
+		return candidate.trim() || undefined;
+	} catch {
+		return undefined;
+	} finally {
+		if (fd !== undefined) {
+			try {
+				closeSync(fd);
+			} catch {
+				// ignore close error
+			}
+		}
+	}
+}
+
+function resolveCurrentSessionId(ctx?: HookContext): string | undefined {
+	const direct = typeof ctx?.sessionId === "string" ? ctx.sessionId.trim() : "";
+	if (direct) return direct;
+	return readSessionIdFromFileHeader(ctx?.sessionFile);
 }
 
 function runMunin(subArgs: string[], stdinPayload: string | null, timeoutMs: number): Promise<string> {
@@ -89,9 +125,41 @@ function runMunin(subArgs: string[], stdinPayload: string | null, timeoutMs: num
 	return promise;
 }
 
+const REPO_SCOPE_CACHE = new Map<string, string>();
+
 function normalizeRepoScope(cwd?: string): string {
 	const target = resolve(cwd || process.cwd());
-	return target.replace(/^\/+|\/+$/g, "");
+	const cached = REPO_SCOPE_CACHE.get(target);
+	if (cached) return cached;
+	let canonical = target;
+	if (existsSync(target)) {
+		try {
+			const out = execFileSync(
+				"git",
+				[
+					"-c",
+					"core.fsmonitor=false",
+					"-c",
+					"core.autocrlf=false",
+					"-C",
+					target,
+					"rev-parse",
+					"--path-format=absolute",
+					"--git-common-dir",
+				],
+				{ timeout: 500, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] },
+			).trim();
+			if (out) {
+				const common = resolve(out);
+				canonical = basename(common) === ".git" ? dirname(common) : common;
+			}
+		} catch {
+			// non-git directory or git timeout: keep resolved target path
+		}
+	}
+	const norm = canonical.replace(/^\/+|\/+$/g, "");
+	REPO_SCOPE_CACHE.set(target, norm);
+	return norm;
 }
 
 function findLatestMainSessionFile(sessionsRoot: string): string | null {
@@ -158,12 +226,17 @@ export default function (pi: ExtensionAPI): void {
 
 	pi.on("before_agent_start", async (event, ctx) => {
 		const repoScope = normalizeRepoScope(ctx?.cwd);
+		const currentSessionId = resolveCurrentSessionId(ctx);
 		const blocks: string[] = [];
 
 		// Per-turn FTS5/Vec + [decision] pointer probe (stdin JSON, never argv)
 		const prompt = String(event?.prompt ?? event?.userPrompt ?? event?.input ?? "").trim();
 		if (prompt.length >= 8) {
 			const probeTimeoutMs = Math.max(1500, Math.round(Number(DECISION_TIMEOUT) * 1000) + 1200);
+			const probePayload: Record<string, string> = { prompt, repo_scope: repoScope };
+			if (currentSessionId) {
+				probePayload.current_session_id = currentSessionId;
+			}
 			const raw = await runMunin(
 				[
 					"probe",
@@ -173,7 +246,7 @@ export default function (pi: ExtensionAPI): void {
 					DECISION_TIMEOUT,
 					...(existsSync(CANONICAL_REPO) ? ["--canonical-repo", CANONICAL_REPO] : []),
 				],
-				JSON.stringify({ prompt, repo_scope: repoScope }),
+				JSON.stringify(probePayload),
 				probeTimeoutMs,
 			);
 			if (raw) {

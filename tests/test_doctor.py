@@ -151,3 +151,92 @@ def test_cli_doctor_json_output(tmp_path: Path, capsys: pytest.CaptureFixture[st
     assert exit_code == 0
     captured = json.loads(capsys.readouterr().out)
     assert captured["ok"] is True
+
+
+def test_p0_doctor_validates_current_config_sections_and_xdg_default(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    xdg_cfg = tmp_path / ".config" / "munin" / "config.toml"
+    xdg_cfg.parent.mkdir(parents=True)
+    xdg_cfg.write_text(
+        """
+[distiller]
+enabled = true
+api = "openai-completions"
+base_url = "http://127.0.0.1:4001/v1"
+model = "test-model"
+
+[embedding]
+enabled = true
+base_url = "http://127.0.0.1:4002/v1"
+model = "embed-model"
+dimensions = 512
+min_similarity = 0.71
+
+[recall]
+default_max_tokens = 8000
+max_snippet_chars = 8000
+""",
+        encoding="utf-8",
+    )
+    res = check_config_security()
+    assert res.status == "pass", res.detail
+    assert str(xdg_cfg) in res.detail
+
+    # Unrecognized key in [embedding] must fail
+    bad_cfg = tmp_path / "bad.toml"
+    bad_cfg.write_text('[embedding]\nunknown_key = true\n', encoding="utf-8")
+    bad_res = check_config_security(bad_cfg)
+    assert bad_res.status == "fail"
+    assert "unrecognized embedding key" in bad_res.detail
+
+
+def test_p0_default_data_dir_and_stats_db_path_and_legacy_notice(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from munin.cli import main
+    from munin.contracts import RawEvent, compute_event_id
+    from munin.store import SqliteMuninRuntime, resolve_data_dir
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("MUNIN_DATA_DIR", raising=False)
+    assert resolve_data_dir() == (tmp_path / ".local" / "share" / "munin").resolve()
+
+    # Empty legacy ~/.munin/munin.db must NOT emit migration notice
+    empty_legacy = SqliteMuninRuntime(tmp_path / ".munin")
+    empty_legacy.close()
+    assert main(["stats", "--json"]) == 0
+    out_empty = capsys.readouterr()
+    parsed = json.loads(out_empty.out)
+    assert parsed["db_path"] == str((tmp_path / ".local" / "share" / "munin" / "munin.db").resolve())
+    assert "legacy DB" not in out_empty.err
+
+    # Non-empty legacy ~/.munin/munin.db MUST emit migration notice on stderr while keeping JSON pure
+    populated = SqliteMuninRuntime(tmp_path / ".munin")
+    try:
+        populated.ingest_event(
+            RawEvent(
+                event_id=compute_event_id("t", "s1", "1"),
+                session_id="s1",
+                user_turn_id="u1",
+                seq_no=1,
+                machine_id="m1",
+                repo_scope="workspace/demo",
+                origin="user_direct",
+                trust="high",
+                event_ts="2026-12-24T00:00:00Z",
+                observed_at="2026-12-24T00:00:00Z",
+                role="user",
+                text="legacy event",
+                raw_ref="t://1",
+            )
+        )
+    finally:
+        populated.close()
+
+    assert main(["stats", "--json"]) == 0
+    out_pop = capsys.readouterr()
+    parsed_pop = json.loads(out_pop.out)
+    assert parsed_pop["db_path"] == str((tmp_path / ".local" / "share" / "munin" / "munin.db").resolve())
+    assert "legacy DB" in out_pop.err

@@ -489,3 +489,119 @@ def test_mvp2_longmemeval_runner_and_paired_statistical_gate() -> None:
     assert report.total_cases == 20
     assert report.munin_hits == 20
     assert report.gate.verdict == "pass"
+
+
+def test_p0_split_with_index_ts_component_never_collides_with_hub_moc(tmp_path: Path) -> None:
+    """Regression: `connectors/omp/index.ts` claims in a split topic must not overwrite `<topic>/index.md`."""
+    from munin.consolidator import (
+        SPLIT_ACTIVE_CLAIM_THRESHOLD,
+        promote_all_proposals_to_okf,
+    )
+    from munin.topics import normalize_topic_slug
+
+    assert normalize_topic_slug("index") == "general"
+    assert normalize_topic_slug("index", fallback="index") == "general"
+
+    rt = SqliteMuninRuntime(tmp_path / "data")
+    repo = tmp_path / "canon"
+    try:
+        # Emit >= SPLIT_ACTIVE_CLAIM_THRESHOLD distinct active claims under topic `munin`,
+        # including >=2 claims whose component path ends in `connectors/omp/index.ts`.
+        total = max(SPLIT_ACTIVE_CLAIM_THRESHOLD + 2, 16)
+        for i in range(total):
+            comp = "connectors/omp/index.ts" if i < 3 else f"src/munin/mod_{i}.py"
+            ev = RawEvent(
+                event_id=compute_event_id("t", f"s-idx-{i}", str(i)),
+                session_id=f"s-idx-{i}",
+                user_turn_id=f"u{i}",
+                seq_no=1,
+                machine_id="m1",
+                repo_scope="workspace/munin",
+                origin="user_direct",
+                trust="high",
+                event_ts=f"2026-12-24T01:{i:02d}:00Z",
+                observed_at=f"2026-12-24T01:{i:02d}:00Z",
+                role="user",
+                text=f"Decision {i}: enforce invariant_{i} in {comp} for munin pipeline.",
+                raw_ref=f"t://idx/{i}",
+                touched_files=(comp,),
+                branch="main",
+            )
+            rt.ingest_event(ev)
+
+        run_phase1_extraction(rt, canonical_repo_root=repo)
+        cons = run_phase2_consolidation(repo)
+        assert cons.op_counts["SPLIT"] >= 1
+
+        # Hub MOC and child sub-page must both exist without ProposalVerificationError
+        hub_md = repo / "proposals" / "munin" / "index.md"
+        child_md = repo / "proposals" / "munin" / "omp.md"
+        assert hub_md.is_file()
+        assert child_md.is_file()
+        assert not (repo / "proposals" / "munin" / "index.proposal.json").exists()
+
+        promoted_pages, linked_claims = promote_all_proposals_to_okf(rt, canonical_repo_root=repo)
+        assert promoted_pages >= 1
+        assert linked_claims >= total
+        assert (repo / "okf" / "munin" / "index.md").is_file()
+        assert (repo / "okf" / "munin" / "omp.md").is_file()
+    finally:
+        rt.close()
+
+
+def test_p0_sleep_runs_index_vec_before_promotion_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """If promotion fails with ProposalVerificationError, vectors from ingest must already be persisted."""
+    from munin import cli as cli_mod
+    from munin.config import EmbeddingConfig, MuninConfig
+    from munin.consolidator import ProposalVerificationError
+    from munin.embeddings import IndexVecReport
+
+    sessions_dir = tmp_path / "sessions"
+    sessions_dir.mkdir()
+    canon = tmp_path / "canon"
+    canon.mkdir()
+    data_dir = tmp_path / "data"
+
+    call_order: list[str] = []
+
+    def _fake_index_vec(_rt: object, _cfg: object, **_kwargs: object) -> IndexVecReport:
+        call_order.append("index_vec")
+        return IndexVecReport(
+            events_indexed=1,
+            event_chunks_indexed=1,
+            sessions_indexed=0,
+            events_skipped=0,
+            sessions_skipped=0,
+            stopped_by_time_budget=False,
+            profile_hash="test",
+            elapsed_seconds=0.01,
+        )
+
+    def _fake_promote(*_args: object, **_kwargs: object) -> tuple[int, int]:
+        call_order.append("promote")
+        raise ProposalVerificationError("simulated digest mismatch")
+
+    monkeypatch.setattr(
+        cli_mod,
+        "load_config",
+        lambda **_kwargs: MuninConfig(embedding=EmbeddingConfig(enabled=True, model="test", dimensions=512)),
+    )
+    monkeypatch.setattr(cli_mod, "run_index_vec", _fake_index_vec)
+    monkeypatch.setattr(cli_mod, "promote_all_proposals_to_okf", _fake_promote)
+
+    with pytest.raises(ProposalVerificationError, match="simulated digest mismatch"):
+        cli_mod.main(
+            [
+                "sleep",
+                "--sessions-dir",
+                str(sessions_dir),
+                "--data-dir",
+                str(data_dir),
+                "--canonical-repo",
+                str(canon),
+            ]
+        )
+
+    assert call_order == ["index_vec", "promote"]

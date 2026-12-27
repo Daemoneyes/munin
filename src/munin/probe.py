@@ -377,6 +377,7 @@ def run_turn_probe(
     *,
     prompt: str,
     repo_scope: str | None = None,
+    current_session_id: str | None = None,
     canonical_repo_root: Path | None = None,
     decision_endpoint: LLMEndpointConfig | None = None,
     decision_timeout_s: float = 1.5,
@@ -411,6 +412,7 @@ def run_turn_probe(
         RecallRequest(
             queries=(prompt[:400],),
             repo_scope=norm_scope,
+            current_session_id=current_session_id,
             max_tokens=600,
         )
     )

@@ -1,10 +1,11 @@
 # Munin Public Benchmarks Report
 
-This report contains **only full-scale, third-party open-source benchmarks** run locally against Munin (no unit tests, linters, or self-authored suites). All three datasets were executed at **100% full scale** in isolated temporary directories with zero cherry-picking:
+This report records third-party open-source benchmarks run locally against Munin in isolated temporary directories. **Protocol, sample size, model, token budget, and confounders differ across sections and are explicitly labeled on each table** — do not compare scores across different protocols or host models directly:
 
-1. **LongMemEval-S** (`xiaowu0162/longmemeval-cleaned`) — **all 500 / 500 questions** (~115K tokens/case)
-2. **LoCoMo** (`snap-research/locomo`) — **all 10 / 10 conversations, all 1,986 / 1,986 QA pairs**
-3. **Continual Learning Bench** (`pgasawa/continual-learning-bench` · `database_exploration / schema_drift`) — **all 40 / 40 stateful SQL episodes × 3 arms** (20 pre-migration + 20 post-migration)
+1. **LongMemEval-S** (`xiaowu0162/longmemeval-cleaned`) — full **500 / 500** 1-pass baseline + **100-question** (`20`/category) & **50-question** (`10`/category) stratified dev/ablation slices
+2. **LoCoMo** (`snap-research/locomo`) — **10 / 10 conversations** (`1,986` QA pairs total; `1,983` completed in multi-turn MCP run)
+3. **Continual Learning Bench** (`pgasawa/continual-learning-bench` · `database_exploration / schema_drift`) — **40 / 40** single-seed stateful SQL episodes × 3 arms
+4. **VibeMemBench** (Python SWE-rebench subset) — **10-task** custom injection-adapter pilot (**inconclusive**, not a production-protocol certification)
 
 ---
 
@@ -49,9 +50,10 @@ Following `AGENTS.md` Section 3 (authentic multi-turn tool-calling session over 
 | `temporal_reasoning` | 0.0% | 10.0% | **70.0%** (7/10) |
 | **OVERALL (`n = 50`)** | **30.0%** | **46.0%** | **70.0% (35/50 · avg `2.20` MCP calls)** |
 
-**Paired Full 100-Q Ablation (3-Tool Dream + L0 vs. 2-Tool Raw-First `recall` + `inspect_raw`, `mai-code-2-flash`, 8K budget)**:
+**Paired 100-Q Stratified Dev-Slice Ablation (3-Tool Dream + L0 vs. 2-Tool Raw-First `recall` + `inspect_raw`, `mai-code-2-flash`, 8K budget)**:
+- *Scope note*: This 100-Q stratified slice (`seed=42`) has been reused across development iterations and is a **regression/ablation dev set**, not an independent held-out benchmark.
 - Removing Turn-1 `l0-index` and `read_topic` lifted **`multi_session` by `+20.0pt`** (`35.0% → 55.0%`, `+6/-2`), lifted **all 4 answerable categories (`n=80`) from `60.0% → 63.8%` (`+3.8pt`)**, and cut `calls=0` from `8 → 3`.
-- However, `abstention` (`n=20`) dropped `55.0% → 40.0%` (`+2/-5`) under the wider 8K raw context, keeping overall 100-Q accuracy tied at **`59.0%`** (`+14/-14` paired).
+- However, `abstention` (`n=20`) dropped `55.0% → 40.0%` (`+2/-5`) under the wider 8K raw context, keeping overall 100-Q accuracy tied at **`59.0%`** (`+14/-14` paired, Tango 95% CI `[-10.7pt, +10.7pt]`).
 - Session-level replay on the 41 failures showed only **`2/100` (2%)** completely missed gold sessions in `recall()`; the remaining failures split between missing specific turns within a hit session (lack of `inspect_raw` expansion), partial multi-session coverage, and over-answering on abstention.
 
 ---
@@ -72,7 +74,8 @@ Setup: Single-shot `munin recall` (≤2,000 tokens, zero vector DB) + `claude-ha
 | *All 5 Categories Combined* | *1,986* | *53.3%* | **54.4%** | **`+1.1pt`** |
 
 **Full-System Multi-Turn MCP Evaluation (`n = 1,983 / 1,986`, `mai-code-2-flash`, 8K Budget, `EmbeddingGemma 2 BF16 @ 0.71`)**:
-- **Standard Cat 1–4 (`n = 1,537`)**: **`62.8%`** (`+17.7pt` over FTS5 1-shot; `multi_hop` `40.8%`, `temporal` `61.8%`, `open_domain` `53.1%`, `single_hop` `71.7%`; avg `2.19` calls).
+- *Confounder note*: Compared against the single-shot table above, this run changed **host model (`haiku-5.5` → `mai-code-2-flash`), recall token budget (`2K` → `8K`), and multi-turn calling** simultaneously; the `+17.7pt` delta cannot be attributed to memory architecture alone.
+- **Standard Cat 1–4 (`n = 1,537`)**: **`62.8%`** (`multi_hop` `40.8%`, `temporal` `61.8%`, `open_domain` `53.1%`, `single_hop` `71.7%`; avg `2.19` calls).
 - **Failure Attribution (`572` failed Cat 1–4)**: **`160/572` (`28.0%`)** were `read_topic`-only (never called `recall()`; `30.1%` acc vs **`68.4%`** on the `1,287` questions that called `recall()`). Among called-`recall` failures (100-Q exact replay), **`59.0%`** had all gold sessions delivered yet failed at the fast Reader (`mai-code-2-flash`), confirming that removing `read_topic` / `l0-index` from the default AI path is the highest-leverage architecture simplification.
 
 ---
@@ -97,12 +100,28 @@ Official metric: `reward = 1 - regret / 15` (`regret = exploratory_queries` if c
 
 ---
 
-## 4. Summary of Honest Findings
+## 4. VibeMemBench 10-Python Custom Adapter Pilot (**Inconclusive**)
 
-1. **What is validated**:
+Dataset: First 10 Python SWE-rebench container tasks (`mai-code-2-flash`, `step_limit=45`, single seed `seed0`, official Podman unit-test harness).
+- **Protocol warning**: This pilot exercised a **custom VibeMemBench injection adapter** (compressing prior repo episodes into `<=3,600`-char issue+summary+diff single events and unconditionally injecting top-1 into Turn 1), **NOT** Munin's production 2-tool on-demand MCP pull (`recall` + `inspect_raw`) + pointer-only `probe`.
+- **Timeout / budget accounting**: On `alteryx__woodwork-1557`, BASE hit `LimitsExceeded` (`api_calls=45`, empty patch — a valid fixed-budget failure, retained in the prespecified 10-task primary analysis), while MUNIN submitted at `api_calls=12` and the evaluation container timed out at `600s`.
+
+| Analysis | Resolved (BASE vs MUNIN) | Paired W/L (Tango 95% CI) | Mean `api_calls` (BASE vs MUNIN) | Total `prompt_tokens` (BASE vs MUNIN) |
+|---|---:|---:|---:|---:|
+| **Prespecified 10-Task Primary** | `3/10` (30.0%) vs `3/10` (30.0%) | `+1 / -1` (`[-34.2pt, +34.2pt]`) | **`18.3` vs `15.2`** (183 vs 152) | `1.73M` vs `1.88M` (`+9.0%`) |
+| *9-Task Sensitivity (excl. eval-timeout `woodwork-1557`)* | `3/9` (33.3%) vs `3/9` (33.3%) | `+1 / -1` (`[-37.5pt, +37.5pt]`) | `15.3` vs `15.6` (138 vs 140) | — |
+
+- **Interpretation**: **Inconclusive** (wide `±34.2pt` paired CI; single-seed `+1` win on `cfn-lint-2387` and `-1` regression on `flake8-comprehensions-553` are observed differences, not causal proof of either net benefit or zero negative transfer).
+
+---
+
+## 5. Summary of Honest Findings
+
+1. **What is validated (Retrieval Engine Baseline)**:
    - Full 500/500 LongMemEval-S lexical FTS5 reaches **45.6%** vs. **`rg` 42.2%** (`+3.4%`, `+17/500` items, beating or tying `rg` in all 5 categories).
-   - Under a local category-aware LongMemEval protocol, single-pass `Munin` reaches **`62.0%`** on the full 500 set (including **`81.9%`** on `knowledge_update`) and **`59.0%`** vs. **`74.0%`** Oracle / **`53.0%`** `rg` multi-turn on the matched 100-Q stratified slice.
-   - Unconditional proactive OKF Wiki prompt injection causes severe post-drift negative transfer (`0.0000` post-drift reward on CL-Bench) and is rejected in favor of pointer-only L0/turn probes + read-only pull MCP.
-2. **Where headroom & next evaluations lie**:
-   - **Closing the remaining 15-point retrieval gap on chat benchmarks**: Optional local embedding channel (e.g., `sqlite-vec`) for synonym/paraphrase recall without sacrificing zero-cloud single-file portability.
-   - **Coding-domain benchmarks on production host models**: Multi-seed `CL-Bench` and real OMP session replay on strong host models (`mai-code-2` / `helium`) with read-time dependency anchors (Git + external schema fingerprints).
+   - On the matched 100-Q stratified slice (`claude-haiku-5.5`), single-pass `Munin` reaches **`59.0%`** vs. **`74.0%`** Oracle and **`53.0%`** `rg` multi-turn; full 500/500 1-pass QA is **`62.0%`**.
+   - Local hybrid search (`FTS5` + local MLX `EmbeddingGemma 2 BF16` @ `min_similarity=0.71` + `session_summaries`) is live in `src/munin/`, and the default AI MCP surface has been simplified to strictly 2 read-only raw-first tools (`recall`, `inspect_raw`) with zero Turn-1 L0 wiki injection.
+   - Unconditional proactive OKF Wiki prompt injection causes severe post-drift negative transfer (`0.0000` post-drift reward on CL-Bench).
+2. **What is NOT yet validated (Product / Coding Net Benefit)**:
+   - Known retrieval weaknesses remain **abstention (`40%` on 100-Q 8K dev slice)** and exhaustive multi-session aggregation.
+   - **Net coding-task benefit over "no memory + `git`/`grep`" under the real production 2-tool MCP protocol is not yet established.** The next validation step is a pre-registered 3-arm replay on real local OMP coding tasks (strict pre-task history, allowing 0 memory calls, reporting paired CI and all-attempt token cost).

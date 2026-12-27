@@ -218,6 +218,7 @@ def handle_mcp_request(
             acl_denied: bool = False,
             hit_count: int | None = None,
             stale_warnings: int | None = None,
+            stale_check_status: str | None = None,
         ) -> None:
             if isinstance(runtime, SqliteMuninRuntime):
                 payload_meta: dict[str, Any] = {
@@ -230,6 +231,8 @@ def handle_mcp_request(
                     payload_meta["hit_count"] = hit_count
                 if stale_warnings is not None:
                     payload_meta["stale_warnings"] = stale_warnings
+                if stale_check_status is not None:
+                    payload_meta["stale_check_status"] = stale_check_status
                 runtime.record_telemetry("mcp_call", payload_meta, repo_scope=bound_repo_scope)
 
         if name == "recall":
@@ -304,7 +307,12 @@ def handle_mcp_request(
                 return _jsonrpc_error(req_id, -32603, "internal storage error")
 
             stale_cnt = sum(1 for h in resp.hits if h.stale_code_warning)
-            _log_mcp("recall", hit_count=len(resp.hits), stale_warnings=stale_cnt)
+            _log_mcp(
+                "recall",
+                hit_count=len(resp.hits),
+                stale_warnings=stale_cnt,
+                stale_check_status=resp.stale_check_status,
+            )
             body = json.dumps(dataclasses.asdict(resp), ensure_ascii=True)
             return _jsonrpc_result(
                 req_id,

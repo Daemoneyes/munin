@@ -35,6 +35,8 @@ class LLMEndpointConfig:
     temperature: float = 0.0
     max_chunk_chars: int = 64000
     max_tokens: int = 8192
+    max_retries: int = 2
+    retry_backoff_seconds: float = 2.0
 
     def __post_init__(self) -> None:
         if self.enabled:
@@ -46,6 +48,10 @@ class LLMEndpointConfig:
             raise ValueError("timeout_seconds must be > 0")
         if self.max_chunk_chars < 512:
             raise ValueError("max_chunk_chars must be >= 512")
+        if not (0 <= self.max_retries <= 5):
+            raise ValueError("max_retries must be between 0 and 5")
+        if self.retry_backoff_seconds < 0:
+            raise ValueError("retry_backoff_seconds must be >= 0")
 
     def resolve_api_key(self) -> str | None:
         """Resolve bearer token from `api_key_env` or `api_key_file` without logging it."""
@@ -202,6 +208,8 @@ def _parse_endpoint(raw: object, *, default_max_tokens: int) -> LLMEndpointConfi
         temperature=float(raw.get("temperature", 0.0)),
         max_chunk_chars=int(raw.get("max_chunk_chars", 64000)),
         max_tokens=int(raw.get("max_tokens", default_max_tokens)),
+        max_retries=int(raw.get("max_retries", 2)),
+        retry_backoff_seconds=float(raw.get("retry_backoff_seconds", 2.0)),
     )
 
 

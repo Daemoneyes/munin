@@ -536,6 +536,25 @@ def _render_okf_v03_proposal(
             lines.append(f"  - {_yaml_scalar(f'[[{rel}]]')}")
     else:
         lines.append("  []")
+    # OKF v0.3 §4.1 namespaced epistemic edges (deterministic from consolidation state)
+    extends_edges: list[str] = []
+    if parent_topic:
+        extends_edges.append(f"[[{parent_topic}/index|{parent_topic}]]")
+    for rel in related_topics:
+        edge = f"[[{rel}]]"
+        if edge not in extends_edges:
+            extends_edges.append(edge)
+    supersedes_edges = [
+        c.claim_id for c in superseded_claims if c.superseded_by
+    ]
+    if extends_edges:
+        lines.append("x-munin-extends:")
+        for edge in extends_edges:
+            lines.append(f"  - {_yaml_scalar(edge)}")
+    if supersedes_edges:
+        lines.append("x-munin-supersedes:")
+        for old_cid in supersedes_edges:
+            lines.append(f"  - {_yaml_scalar(old_cid)}")
     lines.append("touched_files:")
     if all_touched:
         for tf in all_touched:
@@ -1294,12 +1313,50 @@ def run_phase2_consolidation(
             live_rel_paths.add(rel_md)
             proposal_paths.append(str(md_path))
 
+        bad_subtopic_slugs = frozenset(
+            {
+                "com",
+                "org",
+                "net",
+                "io",
+                "dev",
+                "ai",
+                "gov",
+                "edu",
+                "www",
+                "http",
+                "https",
+                "fact",
+                "decision",
+                "procedure",
+                "override",
+            }
+        )
+        url_subtopic_re = re.compile(
+            r"(?:^https?://|://|^(?:www\.)?[a-z0-9-]+(?:\.[a-z0-9-]+)*\.(?:com|org|net|io|dev|ai|gov|edu|co|app|xyz)(?:/|$))",
+            re.IGNORECASE,
+        )
+
+        def _is_valid_subtopic(slug: str) -> bool:
+            if not slug or slug in bad_subtopic_slugs:
+                return False
+            return not slug.isdigit()
+
         def _derive_subtopic(c: ConsolidatedClaim) -> str:
-            comp = c.precondition.path_or_component
-            if comp and comp != "unscoped-component":
-                base = comp.rsplit("/", 1)[-1].split(".")[0]
-                return normalize_topic_slug(base, fallback=c.claim_kind)
-            return normalize_topic_slug(c.claim_kind, fallback="general")
+            comp = c.precondition.path_or_component.strip()
+            if comp and comp != "unscoped-component" and not url_subtopic_re.search(comp):
+                segments = [seg for seg in comp.strip("/").split("/") if seg]
+                if segments:
+                    stem = segments[-1].split(".")[0]
+                    cand = normalize_topic_slug(stem, fallback="")
+                    if _is_valid_subtopic(cand):
+                        return cand
+                    # Reserved/invalid filename stem (e.g. `connectors/omp/index.ts` -> `omp`)
+                    for parent in reversed(segments[:-1]):
+                        parent_slug = normalize_topic_slug(parent, fallback="")
+                        if _is_valid_subtopic(parent_slug):
+                            return parent_slug
+            return "general"
 
         for topic_slug, claims in sorted(claims_by_topic.items()):
             if not claims:
@@ -1450,6 +1507,10 @@ def _promote_frontmatter_status(md_text: str) -> str:
     new_frontmatter = frontmatter.replace(
         needle, "\napproval_status: human_approved", 1
     )
+    if '\nstatus: "proposed"' in new_frontmatter:
+        new_frontmatter = new_frontmatter.replace(
+            '\nstatus: "proposed"', '\nstatus: "active"', 1
+        )
     return new_frontmatter + body
 
 
@@ -1594,6 +1655,23 @@ def promote_all_proposals_to_okf(
     total_linked = 0
     if not proposals_dir.is_dir():
         return 0, 0
+
+    live_rel_md: set[Path] = set()
+    for md_path in sorted(proposals_dir.rglob("*.md")):
+        if md_path.is_symlink():
+            continue
+        live_rel_md.add(md_path.relative_to(proposals_dir))
+
+    # Prune stale okf/*.md files no longer present in proposals/ (e.g. old flat <topic>.md after SPLIT).
+    for existing_md in sorted(okf_dir.rglob("*.md")):
+        if existing_md.is_symlink():
+            continue
+        if existing_md.relative_to(okf_dir) not in live_rel_md:
+            existing_md.unlink(missing_ok=True)
+            parent = existing_md.parent
+            while parent != okf_dir and parent.is_dir() and not any(parent.iterdir()):
+                parent.rmdir()
+                parent = parent.parent
 
     for md_path in sorted(proposals_dir.rglob("*.md")):
         if md_path.is_symlink():

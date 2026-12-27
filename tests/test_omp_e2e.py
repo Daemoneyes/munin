@@ -347,3 +347,116 @@ def test_stdio_mcp_subprocess_full_e2e(tmp_path: Path) -> None:
             proc.stdout.close()
         if proc.stderr is not None:
             proc.stderr.close()
+
+
+def test_omp_connector_probe_excludes_current_session(tmp_path: Path) -> None:
+    """Real `connectors/omp/index.ts` passes current_session_id so active session never self-pointers."""
+    runner = _resolve_ts_runner()
+    sessions_dir = tmp_path / "omp_sessions"
+    sessions_dir.mkdir()
+    data_dir = tmp_path / "munin_data"
+    canon_repo = tmp_path / "munin_memory"
+    canon_repo.mkdir()
+    abs_repo_cwd = str(tmp_path / "workspace" / "selfcheck")
+    Path(abs_repo_cwd).mkdir(parents=True)
+
+    # Seed two sessions in the same repo_scope: current active session + one prior session.
+    sess_curr = sessions_dir / "sess_current.jsonl"
+    sess_curr.write_text(
+        json.dumps({"type": "session", "id": "sess_current", "cwd": abs_repo_cwd})
+        + "\n"
+        + json.dumps(
+            {
+                "type": "message",
+                "id": "m_curr",
+                "timestamp": "2026-12-24T10:00:00Z",
+                "message": {
+                    "role": "user",
+                    "content": "Unique zebra_quasar_token only mentioned in current active session",
+                },
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    sess_prev = sessions_dir / "sess_previous.jsonl"
+    sess_prev.write_text(
+        json.dumps({"type": "session", "id": "sess_previous", "cwd": abs_repo_cwd})
+        + "\n"
+        + json.dumps(
+            {
+                "type": "message",
+                "id": "m_prev",
+                "timestamp": "2026-12-23T10:00:00Z",
+                "message": {
+                    "role": "user",
+                    "content": "Previous session fixed cobalt_nebula_bug in gateway timeout handler",
+                },
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    # Ingest both sessions
+    ing = subprocess.run(  # noqa: S603
+        [
+            _munin_bin(),
+            "ingest-omp",
+            "--sessions-dir",
+            str(sessions_dir),
+            "--data-dir",
+            str(data_dir),
+            "--canonical-repo",
+            str(canon_repo),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert ing.returncode == 0, ing.stderr
+
+    driver_js = tmp_path / "self_probe_driver.mjs"
+    driver_js.write_text(
+        f"""
+import extFactory from {json.dumps(CONNECTOR_TS.as_uri())};
+const handlers = {{}};
+extFactory({{ on(ev, fn) {{ handlers[ev] = fn; }} }});
+
+// 1) Query matching ONLY current session via ctx.sessionFile header fallback (no ctx.sessionId)
+const selfOnly = await handlers.before_agent_start(
+  {{ prompt: "Tell me about zebra_quasar_token current active session" }},
+  {{ cwd: {json.dumps(abs_repo_cwd)}, sessionFile: {json.dumps(str(sess_curr))} }}
+);
+
+// 2) Query matching previous session while ctx.sessionId == sess_current
+const crossSession = await handlers.before_agent_start(
+  {{ prompt: "How did we fix cobalt_nebula_bug gateway timeout handler?" }},
+  {{ cwd: {json.dumps(abs_repo_cwd)}, sessionId: "sess_current" }}
+);
+
+console.log(JSON.stringify({{ selfOnly: selfOnly ?? null, crossSession: crossSession ?? null }}));
+""",
+        encoding="utf-8",
+    )
+
+    env = dict(os.environ)
+    env["MUNIN_BIN"] = _munin_bin()
+    env["MUNIN_DATA_DIR"] = str(data_dir)
+    env["MUNIN_CANONICAL_REPO"] = str(canon_repo)
+    env["MUNIN_OMP_SESSIONS_DIR"] = str(sessions_dir)
+    res = subprocess.run(  # noqa: S603
+        [*runner, str(driver_js)],
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=20,
+        check=False,
+    )
+    assert res.returncode == 0, f"stderr={res.stderr}\nstdout={res.stdout}"
+    parsed = json.loads(res.stdout.strip().splitlines()[-1])
+    assert parsed["selfOnly"] is None, f"Current session leaked into pointer: {parsed['selfOnly']}"
+    assert parsed["crossSession"] is not None
+    content = str(parsed["crossSession"]["message"]["content"])
+    assert "sess_previous" in content
+    assert "sess_current" not in content

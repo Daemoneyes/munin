@@ -157,10 +157,11 @@ Munin integrates with **OMP** through **two thin, complementary layers** (and sh
 
 | File | Role | Key Shared Paths / Settings |
 |---|---|---|
-| `<canonical_repo>/config.toml` | Model endpoints (`[distiller]`, `[decision]`, `[writer]`) | `[decision]` is reused both by nightly `munin sleep` and online `munin probe` |
+| `<canonical_repo>/config.toml` | Model endpoints (`[distiller]`, `[decision]`, `[writer]`, retries) | `[decision]` is reused both by nightly `munin sleep` and online `munin probe` |
+| `<canonical_repo>/purpose.md` *(optional)* | Layer-0 memory Focus / Ignore / Topic routing rules | Injected into Phase 1 `[distiller]` only when present (0 change when absent) |
 | `~/.omp/agent/mcp.json` | Mounts read-only `munin mcp` | `--data-dir` and `--canonical-repo` MUST point to the same directories as the extension |
 | `~/.omp/agent/extensions/munin-connector/index.ts` | Auto-discovered OMP runtime connector | Copy from `connectors/omp/index.ts` (**do NOT** also add it to `~/.omp/agent/config.yml` or hooks will fire twice) |
-| Optional `launchd` / `cron` (`23:00`) | Nightly `munin sleep` | Runs full OKF consolidation & Wiki update using the same `--data-dir` & `--canonical-repo` |
+| Optional `launchd` / `cron` (`23:00`) | Nightly `munin sleep` | Runs full OKF consolidation & Wiki update using the same `--data-dir` & `--canonical-repo` (check vault hygiene anytime with `munin lint --canonical-repo <repo> --strict`) |
 
 ### Install the OMP Connector
 
