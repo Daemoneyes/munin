@@ -325,6 +325,20 @@ def _chunk_events_for_distiller(
     return chunks
 
 
+def _load_purpose_guidance(canonical_repo_root: Path) -> str:
+    """Load optional Layer-0 `purpose.md` steering guidance (empty string when absent)."""
+    purpose_path = canonical_repo_root / "purpose.md"
+    if not purpose_path.is_file() or purpose_path.is_symlink():
+        return ""
+    try:
+        raw = purpose_path.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return ""
+    if not raw:
+        return ""
+    return pre_redact(raw)[:4000]
+
+
 def _distill_chunk_with_llm(
     chunk: Sequence[tuple[RawEvent, str]],
     *,
@@ -332,6 +346,7 @@ def _distill_chunk_with_llm(
     policy: MuninPolicy,
     topic_registry: TopicRegistry | None = None,
     summary_sink: list[str] | None = None,
+    purpose_guidance: str = "",
 ) -> list[ExtractedFragment]:
     by_id: dict[str, tuple[RawEvent, str]] = {ev.event_id: (ev, txt) for ev, txt in chunk}
     transcript_lines: list[str] = []
@@ -342,7 +357,13 @@ def _distill_chunk_with_llm(
             f"{clipped}\n"
         )
     reg = topic_registry if topic_registry is not None else TopicRegistry()
+    purpose_block = (
+        f"Memory Purpose & Filtering Guidance (FOLLOW STRICTLY):\n{purpose_guidance}\n\n"
+        if purpose_guidance
+        else ""
+    )
     user_prompt = (
+        f"{purpose_block}"
         "Canonical Topics catalog (REUSE if applicable):\n"
         f"{reg.render_prompt_catalog()}\n\n"
         "Session transcript:\n\n"
@@ -541,6 +562,7 @@ def extract_fragments_from_events(
     llm_summaries_by_scope: dict[str, list[str]] | None = None,
     failed_chunks_out: list[str] | None = None,
     retry_events_out: list[dict[str, object]] | None = None,
+    purpose_guidance: str = "",
 ) -> list[ExtractedFragment]:
     """Extract redacted, verbatim-verified fragments from a session's events.
 
@@ -586,6 +608,7 @@ def extract_fragments_from_events(
                                 policy=policy,
                                 topic_registry=topic_registry,
                                 summary_sink=scope_sink,
+                                purpose_guidance=purpose_guidance,
                             )
                         )
                         last_err = None
@@ -767,6 +790,7 @@ def run_phase1_extraction(
         config if config is not None else load_config(canonical_repo_root=resolved_repo)
     )
     topic_registry = load_topic_registry(resolved_repo)
+    purpose_guidance = _load_purpose_guidance(resolved_repo)
     repo_key = str(resolved_repo)
 
     inbox_dir = resolved_repo / "inbox"
@@ -864,6 +888,7 @@ def run_phase1_extraction(
             llm_summaries_by_scope=llm_summaries,
             failed_chunks_out=failed_chunks,
             retry_events_out=retry_events,
+            purpose_guidance=purpose_guidance,
         )
         summaries = build_scoped_session_summaries(
             evs,

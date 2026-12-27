@@ -26,6 +26,7 @@ from munin.embeddings import EmbeddingClientError, run_index_vec
 from munin.eval.runner import run_poisoning_gate
 from munin.extractor import run_phase1_extraction
 from munin.ingest_omp import ingest_omp_sessions
+from munin.lint import lint_okf_vault
 from munin.mcp_server import serve_stdio
 from munin.probe import build_l0_directory, run_turn_probe
 from munin.runtime import create_runtime
@@ -221,6 +222,18 @@ def build_parser() -> argparse.ArgumentParser:
         help="Idempotently normalize historical worktree repo_scopes to canonical git common-dir.",
     )
     migrate_parser.add_argument("--data-dir", type=Path, default=None)
+
+    lint_parser = subparsers.add_parser(
+        "lint",
+        help="Run read-only OKF v0.3 link, orphan, frontmatter, and duplicate-claim hygiene checks.",
+    )
+    lint_parser.add_argument("--canonical-repo", type=Path, required=True)
+    lint_parser.add_argument(
+        "--strict",
+        action="store_true",
+        help="Exit with code 1 if any lint issue is found.",
+    )
+    lint_parser.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
 
     subparsers.add_parser(
         "eval-poisoning",
@@ -586,6 +599,23 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0
         finally:
             rt.close()
+
+    if args.command == "lint":
+        lint_rep = lint_okf_vault(args.canonical_repo)
+        if args.json:
+            print(lint_rep.to_json())
+        else:
+            status_word = "OK" if lint_rep.ok else "ISSUES"
+            print(
+                f"[{status_word}] scanned={lint_rep.pages_scanned} "
+                f"(mocs={lint_rep.moc_pages}, concepts={lint_rep.concept_pages}) "
+                f"issues={len(lint_rep.issues)}"
+            )
+            for iss in lint_rep.issues:
+                print(f"  - [{iss.code}] {iss.page}: {iss.detail}")
+        if args.strict and not lint_rep.ok:
+            return 1
+        return 0
 
     if args.command == "eval-poisoning":
         p_rep = run_poisoning_gate()

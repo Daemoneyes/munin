@@ -536,6 +536,25 @@ def _render_okf_v03_proposal(
             lines.append(f"  - {_yaml_scalar(f'[[{rel}]]')}")
     else:
         lines.append("  []")
+    # OKF v0.3 §4.1 namespaced epistemic edges (deterministic from consolidation state)
+    extends_edges: list[str] = []
+    if parent_topic:
+        extends_edges.append(f"[[{parent_topic}/index|{parent_topic}]]")
+    for rel in related_topics:
+        edge = f"[[{rel}]]"
+        if edge not in extends_edges:
+            extends_edges.append(edge)
+    supersedes_edges = [
+        c.claim_id for c in superseded_claims if c.superseded_by
+    ]
+    if extends_edges:
+        lines.append("x-munin-extends:")
+        for edge in extends_edges:
+            lines.append(f"  - {_yaml_scalar(edge)}")
+    if supersedes_edges:
+        lines.append("x-munin-supersedes:")
+        for old_cid in supersedes_edges:
+            lines.append(f"  - {_yaml_scalar(old_cid)}")
     lines.append("touched_files:")
     if all_touched:
         for tf in all_touched:
@@ -1488,6 +1507,10 @@ def _promote_frontmatter_status(md_text: str) -> str:
     new_frontmatter = frontmatter.replace(
         needle, "\napproval_status: human_approved", 1
     )
+    if '\nstatus: "proposed"' in new_frontmatter:
+        new_frontmatter = new_frontmatter.replace(
+            '\nstatus: "proposed"', '\nstatus: "active"', 1
+        )
     return new_frontmatter + body
 
 
@@ -1632,6 +1655,23 @@ def promote_all_proposals_to_okf(
     total_linked = 0
     if not proposals_dir.is_dir():
         return 0, 0
+
+    live_rel_md: set[Path] = set()
+    for md_path in sorted(proposals_dir.rglob("*.md")):
+        if md_path.is_symlink():
+            continue
+        live_rel_md.add(md_path.relative_to(proposals_dir))
+
+    # Prune stale okf/*.md files no longer present in proposals/ (e.g. old flat <topic>.md after SPLIT).
+    for existing_md in sorted(okf_dir.rglob("*.md")):
+        if existing_md.is_symlink():
+            continue
+        if existing_md.relative_to(okf_dir) not in live_rel_md:
+            existing_md.unlink(missing_ok=True)
+            parent = existing_md.parent
+            while parent != okf_dir and parent.is_dir() and not any(parent.iterdir()):
+                parent.rmdir()
+                parent = parent.parent
 
     for md_path in sorted(proposals_dir.rglob("*.md")):
         if md_path.is_symlink():
