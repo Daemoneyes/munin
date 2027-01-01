@@ -7,6 +7,7 @@ import json
 import sqlite3
 import sys
 import time
+import uuid
 from pathlib import Path
 from typing import IO, Any
 
@@ -20,7 +21,9 @@ _MCP_INSTRUCTIONS = (
     "Start historical questions with recall() using 2-3 short keyword/alias queries and verify key hits via inspect_raw(). "
     "MULTI-SESSION RULE: For totals ('how many'), updates ('latest'/'current'), or timeline questions, NEVER stop at the first older hit — "
     "re-run recall() with exclude_sessions=[seen_ids], session_id, or time_from=<last_ts> to verify whether later sessions added or updated facts. "
-    "DRIFT RULE: Treat recalled memory as historical leads, NOT live ground truth; verify code/configs against the live repo before acting."
+    "DRIFT RULE: Treat recalled memory as historical leads, NOT live ground truth; verify code/configs against the live repo before acting. "
+    "MATCH STRENGTH & ABSTENTION: Each hit's match_tier (exact_symbol|strict_and|relaxed_or|semantic_only) and query_term_coverage are match-strength signals (NOT calibrated confidence); "
+    "after checking relevant sessions and inspect_raw(), abstain if no recalled evidence actually supports the asked fact rather than guessing."
 )
 
 MCP_PROTOCOL_VERSION = "2024-11-05"
@@ -173,6 +176,7 @@ def handle_mcp_request(
     bound_repo_scope: str | None = None,
     bound_worktree_root: Path | None = None,
     bound_canonical_repo: Path | None = None,
+    server_session_id: str | None = None,
 ) -> dict[str, Any] | None:
     """Handle one JSON-RPC 2.0 MCP message; returns None for any notification (missing id)."""
     _ = bound_canonical_repo
@@ -219,6 +223,7 @@ def handle_mcp_request(
             hit_count: int | None = None,
             stale_warnings: int | None = None,
             stale_check_status: str | None = None,
+            session_id: str | None = None,
         ) -> None:
             if isinstance(runtime, SqliteMuninRuntime):
                 payload_meta: dict[str, Any] = {
@@ -233,7 +238,21 @@ def handle_mcp_request(
                     payload_meta["stale_warnings"] = stale_warnings
                 if stale_check_status is not None:
                     payload_meta["stale_check_status"] = stale_check_status
-                runtime.record_telemetry("mcp_call", payload_meta, repo_scope=bound_repo_scope)
+                effective_sid = (
+                    session_id.strip()
+                    if isinstance(session_id, str) and session_id.strip()
+                    else (
+                        server_session_id.strip()
+                        if isinstance(server_session_id, str) and server_session_id.strip()
+                        else None
+                    )
+                )
+                runtime.record_telemetry(
+                    "mcp_call",
+                    payload_meta,
+                    repo_scope=bound_repo_scope,
+                    session_id=effective_sid,
+                )
 
         if name == "recall":
             if "worktree_root" in args:
@@ -307,12 +326,28 @@ def handle_mcp_request(
                 return _jsonrpc_error(req_id, -32603, "internal storage error")
 
             stale_cnt = sum(1 for h in resp.hits if h.stale_code_warning)
+            telemetry_sid = (
+                req.current_session_id
+                if req.current_session_id and req.current_session_id.strip()
+                else (
+                    server_session_id
+                    if server_session_id and server_session_id.strip()
+                    else f"mcp:{uuid.uuid4().hex[:16]}"
+                )
+            )
             _log_mcp(
                 "recall",
                 hit_count=len(resp.hits),
                 stale_warnings=stale_cnt,
                 stale_check_status=resp.stale_check_status,
+                session_id=telemetry_sid,
             )
+            if isinstance(runtime, SqliteMuninRuntime) and resp.hits:
+                runtime.record_claim_recall_telemetry(
+                    [h.event_id for h in resp.hits],
+                    session_id=telemetry_sid,
+                    repo_scope=effective_scope,
+                )
             body = json.dumps(dataclasses.asdict(resp), ensure_ascii=True)
             return _jsonrpc_result(
                 req_id,
@@ -392,12 +427,18 @@ def serve_stdio(
     bound_repo_scope: str | None = None,
     bound_worktree_root: Path | None = None,
     bound_canonical_repo: Path | None = None,
+    server_session_id: str | None = None,
     in_stream: IO[str] | IO[bytes] | None = None,
     out_stream: IO[str] | None = None,
 ) -> int:
     """Run bounded, fault-isolated line-delimited JSON-RPC 2.0 MCP server on stdio."""
     reader: IO[str] | IO[bytes] = in_stream if in_stream is not None else sys.stdin.buffer
     writer = out_stream or sys.stdout
+    effective_server_sid = (
+        server_session_id.strip()
+        if isinstance(server_session_id, str) and server_session_id.strip()
+        else f"mcp:{uuid.uuid4().hex[:16]}"
+    )
 
     while True:
         raw_chunk = reader.readline(_MAX_FRAME_BYTES + 1)
@@ -443,6 +484,7 @@ def serve_stdio(
             bound_repo_scope=bound_repo_scope,
             bound_worktree_root=bound_worktree_root,
             bound_canonical_repo=bound_canonical_repo,
+            server_session_id=effective_server_sid,
         )
         if response is not None:
             _write_jsonrpc(writer, response)
