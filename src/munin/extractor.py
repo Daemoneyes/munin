@@ -55,9 +55,10 @@ _DISTILLER_SYSTEM_PROMPT = (
     "1. Architecture & system boundaries (where processes/UIs/SSH/proxies actually execute).\n"
     "2. Configuration & data sources (exact config files, paths, endpoints, limits, env vars).\n"
     "3. Confirmed root causes, resolved bug fixes, and explicit overrides of prior hypotheses.\n"
-    "4. Reusable diagnostic commands, verification steps, or workflow procedures.\n"
+    "4. Reusable diagnostic commands, verification steps, or workflow procedures (including confirmed rate-limit, timeout, or retry troubleshooting runbooks with concrete root causes or mitigations).\n"
     "STRICTLY DISCARD:\n"
     "- Step-by-step investigation narration ('let me check...', '先查一下...', '追一下进程链...').\n"
+    "- One-off transient tool, network, or environment failures/refusals ('connection refused', 'HTTP 502/503/504', 'rate limited', 'timed out', 'tool failed', 'unable to access/connect') that lack a confirmed root cause, permanent constraint, or reusable troubleshooting runbook.\n"
     "- Unanswered questions, greetings, image attachment placeholders, transient status.\n"
     "OUTPUT CONTRACT (STRICT):\n"
     '- Return ONLY a valid JSON object: {"session_summary": "<concise 2-3 sentence English summary of goals, decisions, and outcomes, <= 360 chars>", "claims": [...]}.\n'
@@ -300,6 +301,40 @@ def verify_fragment_quote(fragment: ExtractedFragment, source_text: str) -> bool
     return compute_evidence_span_hash(fragment.evidence_quote) == fragment.evidence_span_hash
 
 
+_TRANSIENT_FAILURE_RE = re.compile(
+    r"(?:"
+    r"\b(?:(?:request|connection|read|command|tool|call)\s+timed?\s*out|timed?\s*out\s+(?:after|waiting)|timeout\s+(?:error|expired))\b"
+    r"|\b(?:connection\s+(?:refused|reset|closed|timed\s*out)|econnrefused|econnreset|etimedout|epipe|broken\s+pipe)\b"
+    r"|\b(?:returned|got|received|failed\s+with|error:?)\s+(?:http\s*)?(?:429|502|503|504)\b"
+    r"|\b(?:rate[\s-]?limited|too\s+many\s+requests|bad\s+gateway|service\s+unavailable|gateway\s+timeout)\b"
+    r"|\b(?:temporary\s+failure|transient\s+(?:error|failure|issue|outage)|network\s+(?:error|unreachable)|dns\s+(?:lookup|resolution)\s+failed)\b"
+    r"|\b(?:tool\s+(?:failed|error|timed\s*out|unavailable)|command\s+not\s+found|permission\s+denied\s+temporarily|could\s+not\s+connect|unable\s+to\s+(?:connect|reach|access|fetch))\b"
+    r"|\b(?:i\s+(?:cannot|can't|am\s+unable\s+to)\s+(?:access|connect|reach|run|execute|fetch|complete))\b"
+    r")",
+    re.IGNORECASE,
+)
+
+_RUNBOOK_PRESERVE_RE = re.compile(
+    r"(?:"
+    r"\b(?:runbook|playbook|workaround|mitigation|troubleshoot(?:ing)?|remediation|diagnosis|diagnostic|fix(?:ed)?\s+(?:by|via|with)|resolved\s+(?:by|via|with)|root\s+cause|confirmed\s+(?:cause|fix|mitigation|workaround|behavior))\b"
+    r"|\b(?:backoff|exponential\s+backoff|jitter|circuit\s+breaker|retry\s+(?:policy|budget|limit|after|with|count|logic|strategy)|increase\s+(?:timeout|limit)|set\s+timeout|rate[\s-]?limit\s+(?:policy|config|quota|threshold|header|budget|runbook|triage))\b"
+    r"|\b(?:always|never|must|should)\s+(?:retry|backoff|set|configure|increase|decrease|check|verify|use|pass|run|cap|limit)\b"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def _is_transient_failure_noise(text: str, *, claim_kind: ClaimKind | None = None) -> bool:
+    """Return True for one-off transient tool/env failures while preserving confirmed troubleshooting runbooks."""
+    if not _TRANSIENT_FAILURE_RE.search(text):
+        return False
+    if claim_kind in ("procedure", "override"):
+        return False
+    return not (
+        _RUNBOOK_PRESERVE_RE.search(text) or _PROCEDURE_RE.search(text) or _OVERRIDE_RE.search(text)
+    )
+
+
 def _is_pure_question(text: str) -> bool:
     stripped = text.strip()
     return stripped.endswith(("?", "\uff1f"))
@@ -408,6 +443,10 @@ def _distill_chunk_with_llm(
         if policy.drop_pure_questions and _is_pure_question(summary):
             continue
         if policy.matches_noise(summary) or policy.matches_noise(quote):
+            continue
+        if _is_transient_failure_noise(
+            summary, claim_kind=cast(ClaimKind, kind_raw)
+        ) and _is_transient_failure_noise(quote, claim_kind=cast(ClaimKind, kind_raw)):
             continue
         # Deterministic verbatim quote verification: reject any hallucinated quote!
         if quote not in clean_source:
@@ -670,6 +709,8 @@ def extract_fragments_from_events(
             if policy.matches_noise(quote):
                 continue
             kind = _classify_claim_kind(quote)
+            if _is_transient_failure_noise(quote, claim_kind=kind):
+                continue
             span_hash = compute_evidence_span_hash(quote)
             frag_id = (
                 "frag_"

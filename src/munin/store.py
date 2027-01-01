@@ -18,6 +18,7 @@ from munin.contracts import (
     ClaimStatus,
     InspectAvailability,
     InspectResponse,
+    MatchTier,
     Origin,
     RawEvent,
     RebuildReport,
@@ -220,6 +221,20 @@ CREATE TABLE IF NOT EXISTS telemetry_events (
     session_id    TEXT,
     payload_json  TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS claim_recall_telemetry (
+    claim_id         TEXT NOT NULL,
+    session_id       TEXT NOT NULL,
+    repo_scope       TEXT,
+    first_recalled_at TEXT NOT NULL,
+    last_recalled_at TEXT NOT NULL,
+    hit_count        INTEGER NOT NULL DEFAULT 1,
+    PRIMARY KEY (claim_id, session_id)
+);
+CREATE INDEX IF NOT EXISTS idx_claim_recall_telemetry_claim
+    ON claim_recall_telemetry(claim_id);
+CREATE INDEX IF NOT EXISTS idx_claim_recall_telemetry_session
+    ON claim_recall_telemetry(session_id);
 """
 
 _EXACT_SYMBOL_RE = re.compile(r"[A-Za-z0-9_./:-]*[-_/.:0-9][A-Za-z0-9_./:-]*")
@@ -1218,6 +1233,7 @@ class SqliteMuninRuntime:
         # Bucket 1: Lexical FTS5 with source-family event_id deduplication (collapsing raw_turn/okf)
         # and capped per-session hits (<=3/session) ordered by BM25 + distinct query-term coverage.
         event_rrf: dict[str, float] = {}
+        event_best_lex_weight: dict[str, float] = {}
         for q in req.queries:
             if not q.strip():
                 continue
@@ -1268,6 +1284,8 @@ class SqliteMuninRuntime:
                     seen_stage_sessions.add(str(row["session_id"]))
                     if ev_id not in merged_rows:
                         merged_rows[ev_id] = (row, weight)
+                    if weight > event_best_lex_weight.get(ev_id, 0.0):
+                        event_best_lex_weight[ev_id] = weight
                 if len(seen_stage_sessions) >= 8:
                     break
 
@@ -1382,6 +1400,7 @@ class SqliteMuninRuntime:
                 if len(tok) >= 3:
                     exact_symbols.add(tok)
 
+        hit_match_strength: dict[str, tuple[MatchTier, float]] = {}
         scored: list[tuple[float, sqlite3.Row, ClaimStatus, str | None, str | None]] = []
         for ev_id in candidate_ids:
             raw_row = row_by_id.get(ev_id)
@@ -1405,6 +1424,18 @@ class SqliteMuninRuntime:
             # get an explicit floor boost so semantic neighbors never displace exact matches.
             exact_hits = sum(1 for sym in exact_symbols if sym in raw_text_lower)
             exact_bonus = 0.45 * (exact_hits / len(exact_symbols)) if exact_symbols else 0.0
+            lex_weight = event_best_lex_weight.get(ev_id, 0.0)
+            if exact_hits > 0:
+                match_tier: MatchTier = "exact_symbol"
+            elif lex_weight >= 0.85:
+                match_tier = "strict_and"
+            elif lex_weight > 0.0:
+                match_tier = "relaxed_or"
+            elif ev_id in vec_scores:
+                match_tier = "semantic_only"
+            else:
+                match_tier = "relaxed_or"
+            hit_match_strength[ev_id] = (match_tier, round(overlap, 4))
             vec_bonus = 0.25 * vec_scores.get(ev_id, 0.0)
             trust_val = cast(Trust, str(raw_row["trust"]))
             trust_bonus = TRUST_RANK[trust_val] / 3.0
@@ -1494,6 +1525,7 @@ class SqliteMuninRuntime:
                 touched_files=touched,
             )
 
+            hit_tier, hit_cov = hit_match_strength.get(ev_id, ("relaxed_or", 0.0))
             hit = RecallHit(
                 event_id=ev_id,
                 session_id=str(row["session_id"]),
@@ -1511,6 +1543,8 @@ class SqliteMuninRuntime:
                 branch=row_branch,
                 worktree_path=row_wt,
                 rank=rel_rank,
+                match_tier=hit_tier,
+                query_term_coverage=hit_cov,
             )
             hit_tokens = _hit_token_cost(hit)
             if selected_hits and used_tokens + hit_tokens > req.max_tokens:
@@ -1536,6 +1570,8 @@ class SqliteMuninRuntime:
                     branch=hit.branch,
                     worktree_path=hit.worktree_path,
                     rank=hit.rank,
+                    match_tier=hit.match_tier,
+                    query_term_coverage=hit.query_term_coverage,
                 )
                 hit_tokens = _hit_token_cost(hit)
 
@@ -1832,6 +1868,10 @@ class SqliteMuninRuntime:
             f"DELETE FROM events_vec WHERE event_id IN ({placeholders});",  # noqa: S608
             all_targets,
         )
+        self._conn.execute(
+            "DELETE FROM claim_recall_telemetry WHERE claim_id = ? OR session_id = ?;",
+            (target_id, target_id),
+        )
         # Cascade-invalidate any derived session_summaries + sessions_vec referencing target_id or revoked events
         # so revoked content can never leak through coarse summaries, sessions_fts, or vector search.
         target_set = set(all_targets)
@@ -2108,6 +2148,54 @@ class SqliteMuninRuntime:
         except sqlite3.Error:
             return
 
+    def record_claim_recall_telemetry(
+        self,
+        event_ids: tuple[str, ...] | list[str],
+        *,
+        session_id: str | None,
+        repo_scope: str | None = None,
+    ) -> int:
+        """Observe-only, fail-open deduplicated `(claim_id, session_id)` recall telemetry.
+
+        Maps returned `event_id`s to active `claim_sources.claim_id`s and upserts one row per
+        `(claim_id, session_id)` pair so repeated recalls in the same session are deduplicated
+        while preserving `hit_count` and timestamps for offline analysis. Never alters ranking.
+        """
+        if not event_ids or not session_id or not session_id.strip():
+            return 0
+        clean_sid = session_id.strip()
+        unique_eids = list(dict.fromkeys(e for e in event_ids if e))
+        if not unique_eids:
+            return 0
+        try:
+            placeholders = ", ".join("?" for _ in unique_eids)
+            rows = self._conn.execute(
+                "SELECT DISTINCT claim_id FROM claim_sources "  # noqa: S608
+                f"WHERE event_id IN ({placeholders}) AND claim_status != 'revoked';",
+                unique_eids,
+            ).fetchall()
+            claim_ids = [str(r["claim_id"]) for r in rows if r["claim_id"]]
+            if not claim_ids:
+                return 0
+            now_utc = datetime.now(UTC).isoformat()
+            for cid in claim_ids:
+                self._conn.execute(
+                    """
+                    INSERT INTO claim_recall_telemetry (
+                        claim_id, session_id, repo_scope, first_recalled_at, last_recalled_at, hit_count
+                    ) VALUES (?, ?, ?, ?, ?, 1)
+                    ON CONFLICT(claim_id, session_id) DO UPDATE SET
+                        last_recalled_at = excluded.last_recalled_at,
+                        hit_count = claim_recall_telemetry.hit_count + 1,
+                        repo_scope = COALESCE(excluded.repo_scope, claim_recall_telemetry.repo_scope);
+                    """,
+                    (cid, clean_sid, repo_scope, now_utc, now_utc),
+                )
+            self._conn.commit()
+            return len(claim_ids)
+        except sqlite3.Error:
+            return 0
+
     def summarize_telemetry(self, *, days: int = 7) -> dict[str, Any]:
         """Aggregate probe funnel, MCP adoption, and ingest health over the last `days` days."""
         from datetime import timedelta
@@ -2191,6 +2279,22 @@ class SqliteMuninRuntime:
                 i_ingested += int(pl.get("events_ingested", 0) or 0)
                 i_failed += int(pl.get("failed_files", 0) or 0)
 
+        claim_stats_row = self._conn.execute(
+            """
+            SELECT COUNT(*) AS unique_pairs,
+                   COUNT(DISTINCT claim_id) AS unique_claims,
+                   COUNT(DISTINCT session_id) AS unique_sessions,
+                   COALESCE(SUM(hit_count), 0) AS total_hits
+            FROM claim_recall_telemetry
+            WHERE last_recalled_at >= ?;
+            """,
+            (cutoff,),
+        ).fetchone()
+        claim_unique_pairs = int(claim_stats_row["unique_pairs"]) if claim_stats_row is not None else 0
+        claim_unique_claims = int(claim_stats_row["unique_claims"]) if claim_stats_row is not None else 0
+        claim_unique_sessions = int(claim_stats_row["unique_sessions"]) if claim_stats_row is not None else 0
+        claim_total_hits = int(claim_stats_row["total_hits"]) if claim_stats_row is not None else 0
+
         non_trivial = max(0, p_total - p_trivial)
         fts_hits = max(0, non_trivial - p_no_fts)
         return {
@@ -2216,6 +2320,10 @@ class SqliteMuninRuntime:
                 "recall_zero_hit_rate": round(m_recall_zero / m_recalls, 4) if m_recalls else 0.0,
                 "stale_warning_hits": m_stale_hits,
                 "acl_denied": m_acl_denied,
+                "claim_recall_unique_pairs": claim_unique_pairs,
+                "claim_recall_unique_claims": claim_unique_claims,
+                "claim_recall_unique_sessions": claim_unique_sessions,
+                "claim_recall_total_hits": claim_total_hits,
                 "p50_ms": _pct(m_lat, 0.50),
                 "p95_ms": _pct(m_lat, 0.95),
             },

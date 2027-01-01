@@ -402,6 +402,7 @@ def run_turn_probe(
                     "latency_ms": round((time.monotonic() - t0) * 1000.0, 1),
                 },
                 repo_scope=norm_scope,
+                session_id=current_session_id,
             )
         return res
 

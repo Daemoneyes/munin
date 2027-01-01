@@ -19,6 +19,7 @@ Origin = Literal[
 ]
 Trust = Literal["high", "medium", "low", "none"]
 ClaimStatus = Literal["active", "deprecated", "contested", "revoked"]
+MatchTier = Literal["exact_symbol", "strict_and", "relaxed_or", "semantic_only"]
 InspectAvailability = Literal["available", "truncated", "unavailable"]
 PromotionAction = Literal["APPEND", "SKIP", "SUPERSEDE", "PROCEDURE", "SKILL", "INJECT"]
 
@@ -170,6 +171,8 @@ class RecallHit:
     branch: str | None = None
     worktree_path: str | None = None
     rank: int = 0
+    match_tier: MatchTier = "relaxed_or"
+    query_term_coverage: float = 0.0
 
 
 @dataclass(frozen=True)
