@@ -33,7 +33,7 @@ class LLMEndpointConfig:
     api_key_file: str | None = None
     timeout_seconds: float = 90.0
     temperature: float = 0.0
-    max_chunk_chars: int = 64000
+    max_chunk_chars: int = 24000
     max_tokens: int = 8192
     max_retries: int = 2
     retry_backoff_seconds: float = 2.0
@@ -206,7 +206,7 @@ def _parse_endpoint(raw: object, *, default_max_tokens: int) -> LLMEndpointConfi
         api_key_file=str(raw["api_key_file"]).strip() if raw.get("api_key_file") else None,
         timeout_seconds=float(raw.get("timeout_seconds", 90.0)),
         temperature=float(raw.get("temperature", 0.0)),
-        max_chunk_chars=int(raw.get("max_chunk_chars", 64000)),
+        max_chunk_chars=int(raw.get("max_chunk_chars", 24000)),
         max_tokens=int(raw.get("max_tokens", default_max_tokens)),
         max_retries=int(raw.get("max_retries", 2)),
         retry_backoff_seconds=float(raw.get("retry_backoff_seconds", 2.0)),

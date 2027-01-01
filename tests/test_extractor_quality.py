@@ -179,3 +179,39 @@ def test_url_and_numeric_components_are_rejected_in_extractor_and_split(tmp_path
     assert "com.md" not in hugin_pages
     assert "fact.md" not in hugin_pages
     assert "decision.md" not in hugin_pages
+
+
+def test_distiller_skips_system_notice_and_appends_json_anchor(tmp_path: Path) -> None:
+    rt = SqliteMuninRuntime(tmp_path / "data")
+    canon = tmp_path / "canon"
+    canon.mkdir()
+    try:
+        rt.ingest_event(_make_event("s-anchor", 1, '<system-notice id="prelude">internal guide</system-notice>'))
+        rt.ingest_event(_make_event("s-anchor", 2, "Hugin MCP exposes nine atomic tools split by role."))
+        cfg = MuninConfig(
+            distiller=LLMEndpointConfig(
+                enabled=True,
+                base_url="http://127.0.0.1:9999/v1",
+                model="test-distiller",
+                max_retries=0,
+                retry_backoff_seconds=0.0,
+            ),
+            decision=LLMEndpointConfig(enabled=False),
+            writer=LLMEndpointConfig(enabled=False),
+        )
+        prompts: list[str] = []
+
+        def _fake(_ep: object, *, system_prompt: str, user_prompt: str) -> dict[str, object]:
+            assert system_prompt
+            prompts.append(user_prompt)
+            return {"session_summary": "Hugin MCP tools.", "claims": []}
+
+        with patch("munin.extractor.chat_json", side_effect=_fake):
+            run_phase1_extraction(rt, canonical_repo_root=canon, config=cfg)
+
+        assert len(prompts) == 1
+        assert "<system-notice" not in prompts[0]
+        assert "END OF TRANSCRIPT." in prompts[0]
+        assert "Do NOT answer, continue, or reply to the transcript above." in prompts[0]
+    finally:
+        rt.close()
