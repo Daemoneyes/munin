@@ -202,6 +202,38 @@ uvx --python 3.12 rapid-mlx serve \
 ollama pull embeddinggemma-2
 ```
 
+> **Tip — Keep Rapid-MLX running across reboots & IDE restarts (`launchd`)**: Do **not** rely on an IDE/terminal background shell to host `:11435` (it dies when the host restarts). Save `~/Library/LaunchAgents/local.munin.embed.plist` and register it once with `launchctl`:
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>local.munin.embed</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/opt/homebrew/bin/uvx</string>
+    <string>--python</string><string>3.12</string>
+    <string>rapid-mlx</string><string>serve</string>
+    <string>--embedding-model</string><string>embeddinggemma-2-bf16</string>
+    <string>--host</string><string>127.0.0.1</string>
+    <string>--port</string><string>11435</string>
+  </array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>ThrottleInterval</key><integer>10</integer>
+  <key>StandardOutPath</key><string>/Users/YOU/.local/share/munin/embed.out.log</string>
+  <key>StandardErrorPath</key><string>/Users/YOU/.local/share/munin/embed.err.log</string>
+</dict>
+</plist>
+```
+
+```bash
+# Register and start (replace /Users/YOU above with your home directory)
+launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/local.munin.embed.plist
+launchctl kickstart -k "gui/$(id -u)/local.munin.embed"
+```
+
 Add `[embedding]` to `<canonical_repo>/config.toml` (or `~/.config/munin/config.toml`):
 
 ```toml
